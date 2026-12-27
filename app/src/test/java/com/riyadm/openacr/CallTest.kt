@@ -1,0 +1,132 @@
+package com.riyadm.openacr
+
+import com.riyadm.openacr.data.Direction
+import com.riyadm.openacr.data.Kind
+import com.riyadm.openacr.data.RuleMode
+import com.riyadm.openacr.detect.CallBrain
+import com.riyadm.openacr.detect.CallBrain.Phone
+import com.riyadm.openacr.detect.CallBrain.Via
+import com.riyadm.openacr.detect.CallInfo
+import com.riyadm.openacr.detect.Policy
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class CallTest {
+    private class Rec(var split: Boolean = false) : CallBrain.Out {
+        val log = ArrayList<String>()
+        var last: CallInfo? = null
+        var phone = Phone.IDLE
+        var mode = 0
+        override fun callStarted(info: CallInfo) { last = info; log += "start ${info.kind} ${info.direction} ${info.number ?: info.name ?: info.appPackage}" }
+        override fun callChanged(info: CallInfo) { last = info; log += "change" }
+        override fun callEnded(info: CallInfo) { log += "end" }
+        override fun ringing(info: CallInfo) { log += "ring ${info.number ?: info.name}" }
+        override fun phoneNow() = phone
+        override fun audioModeNow() = mode
+        override fun isCallApp(pkg: String) = pkg == "com.whatsapp"
+        override fun splitCalls() = split
+    }
+
+    private fun play(r: Rec = Rec(), block: TestScope.(CallBrain, Rec) -> Unit) = runTest { block(CallBrain(this, { currentTime }, r), r) }
+    private fun Rec.starts() = log.count { it.startsWith("start") }
+    private fun Rec.ends() = log.count { it == "end" }
+
+    @Test fun incomingCallGetsNumberWhicheverBroadcastHasIt() = play { b, r ->
+        b.onPhone(Phone.RINGING, null); b.onPhone(Phone.RINGING, "+49170"); b.onPhone(Phone.OFFHOOK, null); b.onPhone(Phone.IDLE, null)
+        assertEquals(listOf("ring null", "ring +49170", "start PHONE IN +49170", "end"), r.log)
+    }
+
+    @Test fun outgoingCallNumberMayComeLate() = play { b, r ->
+        b.onPhone(Phone.OFFHOOK, null); b.onPhone(Phone.OFFHOOK, "123456")
+        assertEquals(1, r.starts()); assertEquals(Direction.OUT, r.last!!.direction); assertEquals("123456", r.last!!.number)
+    }
+
+    @Test fun missedCallRecordsNothing() = play { b, r -> b.onPhone(Phone.RINGING, "1"); b.onPhone(Phone.IDLE, "1"); assertEquals(0, r.starts()) }
+
+    @Test fun secondCallIsSplitOnlyWhenWanted() {
+        play(Rec(true)) { b, r -> b.onPhone(Phone.OFFHOOK, "111"); b.onPhone(Phone.RINGING, "222"); b.onPhone(Phone.OFFHOOK, null); b.onPhone(Phone.IDLE, null); assertEquals(2, r.starts()); assertEquals(2, r.ends()); assertEquals("222", r.last!!.number) }
+        play(Rec(false)) { b, r -> b.onPhone(Phone.OFFHOOK, "111"); b.onPhone(Phone.RINGING, "222"); b.onPhone(Phone.OFFHOOK, null); b.onPhone(Phone.IDLE, null); assertEquals(1, r.starts()); assertEquals(1, r.ends()) }
+    }
+
+    @Test fun appCallStartsAndEndsWithTheAudioMode() = play { b, r ->
+        r.mode = 3; b.onAudioMode(3, "com.whatsapp", Via.DAEMON); advanceTimeBy(400)
+        assertEquals(1, r.starts()); assertEquals("com.whatsapp", r.last!!.appPackage)
+        r.mode = 0; b.onAudioMode(0, null, Via.DAEMON); advanceTimeBy(1600); assertEquals(1, r.ends())
+    }
+
+    @Test fun shortFlickersDoNotCutACall() = play { b, r ->
+        r.mode = 3; b.onAudioMode(3, null, Via.SYSTEM); advanceTimeBy(400)
+        r.mode = 0; b.onAudioMode(0, null, Via.SYSTEM); advanceTimeBy(700)
+        r.mode = 3; b.onAudioMode(3, null, Via.SYSTEM); advanceTimeBy(5000)
+        assertEquals(1, r.starts()); assertEquals(0, r.ends())
+    }
+
+    @Test fun leavingTheCallScreenKeepsRecording() = play { b, r ->
+        b.onForeground("com.whatsapp"); r.mode = 3; b.onAudioMode(3, null, Via.SYSTEM); advanceTimeBy(400)
+        assertEquals("com.whatsapp", r.last!!.appPackage)
+        b.onForeground("com.android.chrome"); advanceTimeBy(60_000); assertEquals(0, r.ends())
+    }
+
+    @Test fun nameComesFromTheNotificationBeforeOrAfter() {
+        play { b, r -> b.onNotification("k", "com.whatsapp", "Anna", true); r.mode = 3; b.onAudioMode(3, null, Via.SYSTEM); advanceTimeBy(400); assertEquals("Anna", r.last!!.name); assertEquals(Direction.IN, r.last!!.direction); assertEquals("ring Anna", r.log[0]) }
+        play { b, r -> r.mode = 3; b.onAudioMode(3, null, Via.SYSTEM); advanceTimeBy(400); assertNull(r.last!!.name); b.onNotification("k", "com.whatsapp", "Ben", false); assertEquals("Ben", r.last!!.name); assertEquals(1, r.starts()) }
+    }
+
+    @Test fun phoneCallTakesOverFromAppCallAndBack() = play { b, r ->
+        r.mode = 3; b.onAudioMode(3, "com.whatsapp", Via.SYSTEM); advanceTimeBy(400)
+        r.phone = Phone.OFFHOOK; r.mode = 2; b.onPhone(Phone.OFFHOOK, "5"); b.onAudioMode(2, null, Via.SYSTEM); advanceTimeBy(3000)
+        assertEquals(Kind.PHONE, r.last!!.kind); assertEquals(1, r.ends())
+        r.phone = Phone.IDLE; b.onPhone(Phone.IDLE, null); r.mode = 3; b.onAudioMode(3, "com.whatsapp", Via.SYSTEM); advanceTimeBy(1000)
+        assertEquals(3, r.starts()); assertEquals(Kind.VOIP, r.last!!.kind)
+    }
+
+    @Test fun phoneCallIsFoundWithoutABroadcast() = play { b, r ->
+        r.phone = Phone.OFFHOOK; r.mode = 2; b.onAudioMode(2, null, Via.DAEMON); advanceTimeBy(1000)
+        assertEquals(1, r.starts()); assertEquals(Kind.PHONE, r.last!!.kind)
+        r.phone = Phone.IDLE; r.mode = 0; b.onAudioMode(0, null, Via.DAEMON); advanceTimeBy(1000); assertEquals(1, r.ends())
+    }
+
+    @Test fun runningCallIsPickedUpAfterARestart() {
+        play { b, r -> r.phone = Phone.OFFHOOK; r.mode = 2; b.resync(); advanceTimeBy(2000); assertEquals(1, r.starts()) }
+        play { b, r -> r.mode = 3; b.resync(); advanceTimeBy(2000); assertEquals(1, r.starts()); assertEquals(Kind.VOIP, r.last!!.kind) }
+    }
+
+    @Test fun everySignalTwiceStillGivesOneRecording() = play { b, r ->
+        r.mode = 3; repeat(4) { b.onAudioMode(3, "com.whatsapp", if (it % 2 == 0) Via.SYSTEM else Via.DAEMON); b.onNotification("k", "com.whatsapp", "A", false) }
+        advanceTimeBy(1000); r.mode = 0; repeat(4) { b.onAudioMode(0, null, Via.SYSTEM) }; b.onNotificationGone("k"); advanceTimeBy(5000)
+        assertEquals(1, r.starts()); assertEquals(1, r.ends())
+    }
+
+    // Policy
+
+    private val base = Policy("all", true, true, true, "default", false, emptySet(), emptySet(), false)
+    private fun facts(rule: RuleMode = RuleMode.DEFAULT, known: Boolean = true, headset: Boolean = false, app: Boolean = true) = Policy.Facts(rule, known, headset, app)
+    private fun phone(d: Direction = Direction.IN, sim: String? = null) = CallInfo(Kind.PHONE, 0, d, "1", sim = sim)
+    private fun voip(app: String?) = CallInfo(Kind.VOIP, 0, appPackage = app)
+
+    @Test fun rulesBeatEverything() {
+        assertEquals(Policy.Why.YES, base.copy(auto = "off").decide(phone(), facts(RuleMode.ALWAYS)))
+        assertEquals(Policy.Why.RULE_NEVER, base.decide(phone(), facts(RuleMode.NEVER)))
+    }
+
+    @Test fun switchesDoWhatTheySay() {
+        assertEquals(Policy.Why.YES, base.decide(phone(), facts()))
+        assertEquals(Policy.Why.AUTO_OFF, base.copy(auto = "off").decide(phone(), facts()))
+        assertEquals(Policy.Why.NOT_LISTED, base.copy(auto = "listed").decide(phone(), facts()))
+        assertEquals(Policy.Why.YES, base.copy(auto = "listed", unknown = "always").decide(phone(), facts(known = false)))
+        assertEquals(Policy.Why.UNKNOWN_CALLER, base.copy(unknown = "never").decide(phone(), facts(known = false)))
+        assertEquals(Policy.Why.DIRECTION, base.copy(incoming = false).decide(phone(), facts()))
+        assertEquals(Policy.Why.YES, base.copy(incoming = false).decide(phone(Direction.OUT), facts()))
+        assertEquals(Policy.Why.HEADSET, base.copy(skipHeadset = true).decide(phone(), facts(headset = true)))
+        assertEquals(Policy.Why.SIM, base.copy(skipSims = setOf("Work")).decide(phone(sim = "Work"), facts()))
+        assertEquals(Policy.Why.VOIP_OFF, base.copy(voip = false).decide(voip("com.whatsapp"), facts()))
+        assertEquals(Policy.Why.APP_OFF, base.copy(voipOff = setOf("com.whatsapp")).decide(voip("com.whatsapp"), facts()))
+        assertEquals(Policy.Why.OTHER_APP, base.decide(voip("com.game"), facts(app = false)))
+        assertEquals("unknown apps are recorded rather than missed", Policy.Why.YES, base.decide(voip(null), facts(app = false)))
+    }
+}

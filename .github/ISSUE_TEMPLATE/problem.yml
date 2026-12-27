@@ -1,0 +1,15 @@
+name: Something does not work
+description: A call was not recorded, one side is missing, a crash, anything else
+body:
+  - type: input
+    attributes: { label: Phone and Android version, placeholder: "Pixel 6, Android 17" }
+    validations: { required: true }
+  - type: input
+    attributes: { label: OpenACR version, placeholder: "1.0.12 (Settings > About)" }
+    validations: { required: true }
+  - type: dropdown
+    attributes: { label: Recording engine, options: [Paired with the phone, Shizuku, Root, "Off, accessibility service only", I do not know] }
+    validations: { required: true }
+  - type: textarea
+    attributes: { label: What happened, description: "Which app or phone call, with a headset or not, and what the Health screen lists under “What happened lately”. Please leave out names and numbers." }
+    validations: { required: true }

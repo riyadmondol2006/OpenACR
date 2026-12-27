@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-path name="shared" path="Recordings/OpenACR/"/>
+    <external-path name="music" path="Music/OpenACR/"/>
+    <files-path name="inside" path="recordings/"/>
+    <cache-path name="export" path="export/"/>
+</paths>

@@ -1,0 +1,174 @@
+# Builds, tests and publishes OpenACR.
+#  - Every push to main: unit tests, lint, signed APKs, and a GitHub release "vX.Y.N" with checksums.
+#    The app finds new versions by asking GitHub for the latest release.
+#  - "Run workflow" on the Actions page does the same, for example right after the signing secrets were added.
+#  - Pull requests: unit tests, lint and a debug build, without secrets and without a release.
+#
+# Version: X.Y comes from openacr.version in gradle.properties, N is the number of commits. versionCode is 1000 + N.
+#
+# Signing needs four repository secrets: KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD (docs/RELEASING.md).
+# Without them everything is still built and tested, but nothing is published.
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Test, build and release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the code (all of it, for the version number and the release notes)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up the Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platforms;android-37.2 build-tools;37.0.0 platform-tools"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Work out the version
+        id: version
+        run: |
+          n=$(git rev-list --count HEAD)
+          name="$(sed -n 's/^openacr.version=//p' gradle.properties).$n"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "code=$((1000 + n))" >> "$GITHUB_OUTPUT"
+          echo "### OpenACR $name" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Unit tests and lint
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug --stacktrace
+
+      - name: Debug build (pull requests)
+        if: github.event_name == 'pull_request'
+        run: ./gradlew :app:assembleDebug --stacktrace
+
+      # Secrets go only to the steps that need them. The key is tried out before the long build starts.
+      - name: Prepare the signing key
+        id: key
+        if: github.event_name != 'pull_request'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          missing=()
+          for s in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            [ -n "${!s//[[:space:]]/}" ] || missing+=("$s")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::warning title=Nothing is published yet::Add the repository secret(s) ${missing[*]} and run this workflow again. See docs/RELEASING.md."
+            echo "No release: the signing secrets are missing (${missing[*]})." >> "$GITHUB_STEP_SUMMARY"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          store="$RUNNER_TEMP/release.jks"
+          (umask 077 && printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$store") \
+            || { echo "::error title=KEYSTORE_BASE64 is not valid base64::Make it with: base64 -w0 your.jks"; exit 1; }
+          keytool -list -keystore "$store" -storepass:env KEYSTORE_PASSWORD > /dev/null 2>&1 \
+            || { echo "::error title=The keystore does not open::Check KEYSTORE_BASE64 and KEYSTORE_PASSWORD."; exit 1; }
+          mkdir "$RUNNER_TEMP/probe" && echo x > "$RUNNER_TEMP/probe/x"
+          jar --create --file "$RUNNER_TEMP/probe.jar" -C "$RUNNER_TEMP/probe" x
+          jarsigner -keystore "$store" -storepass:env KEYSTORE_PASSWORD -keypass:env KEY_PASSWORD "$RUNNER_TEMP/probe.jar" "$KEY_ALIAS" > /dev/null 2>&1 \
+            || { echo "::error title=The key can't sign::Check KEY_ALIAS and KEY_PASSWORD."; exit 1; }
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Release build
+        if: github.event_name != 'pull_request'
+        env:
+          OPENACR_KEYSTORE: ${{ steps.key.outputs.ready == 'true' && format('{0}/release.jks', runner.temp) || '' }}
+          OPENACR_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          OPENACR_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          OPENACR_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          # Optional sign-in ids for cloud backup (docs/CLOUD_BACKUP.md)
+          OPENACR_GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          OPENACR_GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          OPENACR_DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          OPENACR_ONEDRIVE_CLIENT_ID: ${{ secrets.ONEDRIVE_CLIENT_ID }}
+        run: >-
+          ./gradlew :app:assembleRelease -PsplitApks --no-configuration-cache --stacktrace
+          -PverName=${{ steps.version.outputs.name }} -PverCode=${{ steps.version.outputs.code }}
+
+      - name: Check, name and sum up the files
+        if: steps.key.outputs.ready == 'true'
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+          CODE: ${{ steps.version.outputs.code }}
+        run: |
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          mkdir -p dist
+          for abi in arm64-v8a armeabi-v7a x86_64 universal; do
+            src="app/build/outputs/apk/release/app-$abi-release.apk"; out="dist/OpenACR-$NAME-$abi.apk"
+            certs=$("$tools/apksigner" verify --print-certs "$src")
+            if grep -q "CN=Android Debug" <<< "$certs"; then echo "::error::$src is signed with a debug key"; exit 1; fi
+            grep -q "versionCode='$CODE' versionName='$NAME'" <<< "$("$tools/aapt2" dump badging "$src")" \
+              || { echo "::error::$src does not carry version $NAME ($CODE)"; exit 1; }
+            "$tools/zipalign" -c -P 16 4 "$src"
+            cp "$src" "$out"
+          done
+          grep "SHA-256 digest" <<< "$certs" | head -1
+          (cd dist && sha256sum *.apk > SHA256SUMS)
+
+      - name: Write the release notes
+        if: steps.key.outputs.ready == 'true'
+        run: .github/scripts/notes.sh > release-notes.md
+
+      - name: Publish the release
+        if: steps.key.outputs.ready == 'true' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.version.outputs.name }}
+        run: |
+          # GitHub sometimes refuses a release that follows another one closely, so it gets a few chances.
+          for try in 1 2 3; do
+            if gh release view "$TAG" > /dev/null 2>&1; then
+              gh release upload "$TAG" dist/* --clobber && break
+            else
+              gh release create "$TAG" dist/* --title "OpenACR ${TAG#v}" --notes-file release-notes.md --target "$GITHUB_SHA" --latest && break
+            fi
+            [ "$try" = 3 ] && exit 1
+            sleep $((try * 30))
+          done
+          echo "Published $TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Throw the key away
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Keep the reports when something failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reports
+          path: app/build/reports/
+          if-no-files-found: ignore
+          retention-days: 7
