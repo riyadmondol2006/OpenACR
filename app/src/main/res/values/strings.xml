@@ -37,6 +37,7 @@
         <item quantity="one">A call was not recorded</item>
         <item quantity="other">%1$d calls were not recorded</item>
     </plurals>
+    <string name="busy">Something else is still running. Try again when it is done.</string>
     <plurals name="recordings">
         <item quantity="one">%1$d recording</item>
         <item quantity="other">%1$d recordings</item>
@@ -139,7 +140,10 @@
     <string name="t_this_address_is_not_encrypted_only">This address is not encrypted. Only use it in your own network.</string>
     <string name="t_sign_in">Sign in</string>
     <string name="t_test_and_save">Test and save</string>
-    <string name="t_x_recordings_restored">%1$d recordings restored</string>
+    <plurals name="x_recordings_restored">
+        <item quantity="one">%1$d recording restored</item>
+        <item quantity="other">%1$d recordings restored</item>
+    </plurals>
     <string name="t_active">Active</string>
     <string name="t_only_starred_recordings">Only starred recordings</string>
     <string name="t_a_folder_for_each_day">A folder for each day</string>
@@ -361,7 +365,10 @@
     <string name="t_the_trash_is_empty">The trash is empty</string>
     <string name="t_deleted_recordings_are_kept_here_for">Deleted recordings are kept here for a while.</string>
     <string name="t_delete_everything_in_the_trash">Delete everything in the trash?</string>
-    <string name="t_x_recordings_x_this_cannot_be">%1$d recordings, %2$s. This cannot be undone.</string>
+    <plurals name="x_recordings_x_this_cannot_be">
+        <item quantity="one">%1$d recording, %2$s. This cannot be undone.</item>
+        <item quantity="other">%1$d recordings, %2$s. This cannot be undone.</item>
+    </plurals>
     <string name="t_restore">Restore</string>
     <string name="t_delete_for_good">Delete for good</string>
     <string name="t_recordings">Recordings</string>
@@ -431,7 +438,10 @@
     <string name="t_enter_your_pin">Enter your PIN</string>
     <string name="t_use_fingerprint_or_face">Use fingerprint or face</string>
     <string name="t_delete_digit">Delete digit</string>
-    <string name="t_x_addresses_updated">%1$d addresses updated</string>
+    <plurals name="x_addresses_updated">
+        <item quantity="one">%1$d address updated</item>
+        <item quantity="other">%1$d addresses updated</item>
+    </plurals>
     <string name="t_privacy_and_lock">Privacy and lock</string>
     <string name="t_lock">Lock</string>
     <string name="t_lock_openacr_with_a_pin">Lock OpenACR with a PIN</string>
@@ -552,10 +562,19 @@
     <string name="t_when_it_rings">When it rings</string>
     <string name="t_say_who_is_calling">Say who is calling</string>
     <string name="t_reads_out_the_name_when_the">Reads out the name when the phone is not silenced</string>
-    <string name="t_x_recordings_added">%1$d recordings added</string>
-    <string name="t_x_recordings_moved">%1$d recordings moved</string>
+    <plurals name="x_recordings_added">
+        <item quantity="one">%1$d recording added</item>
+        <item quantity="other">%1$d recordings added</item>
+    </plurals>
+    <plurals name="x_recordings_moved">
+        <item quantity="one">%1$d recording moved</item>
+        <item quantity="other">%1$d recordings moved</item>
+    </plurals>
     <string name="t_saved">Saved</string>
-    <string name="t_settings_and_details_of_x_recordings">Settings and details of %1$d recordings restored</string>
+    <plurals name="settings_and_details_of_x_recordings">
+        <item quantity="one">Settings and details of %1$d recording restored</item>
+        <item quantity="other">Settings and details of %1$d recordings restored</item>
+    </plurals>
     <string name="t_x_recordings">%1$d recordings</string>
     <string name="t_where_recordings_go">Where recordings go</string>
     <string name="t_folder">Folder</string>
@@ -589,7 +608,10 @@
     <string name="t_pattern">Pattern</string>
     <string name="t_you_can_use">You can use: </string>
     <string name="t_move_your_recordings_too">Move your recordings too?</string>
-    <string name="t_all_x_recordings_can_be_moved">All %1$d recordings can be moved to the new folder now.</string>
+    <plurals name="all_x_recordings_can_be_moved">
+        <item quantity="one">The recording can be moved to the new folder now.</item>
+        <item quantity="other">All %1$d recordings can be moved to the new folder now.</item>
+    </plurals>
     <string name="t_move">Move</string>
     <string name="t_turns_recordings_into_text_you_can">Turns recordings into text you can search. A speech model is downloaded once and then works without internet. Your calls never leave the phone.</string>
     <string name="t_speech_model">Speech model</string>
@@ -647,4 +669,6 @@
     <string name="t_it_is_on">It is on</string>
     <string name="t_it_also_takes_over_by_itself">It also takes over by itself whenever the engine is not running.</string>
     <string name="t_turn_it_on">Turn it on</string>
+    <string name="t_accept_the_new_identity">Accept the new identity</string>
+    <string name="t_only_if_you_set_up_the">Only if you set up the server again yourself. Otherwise someone else may be answering in its place.</string>
 </resources>

@@ -97,8 +97,7 @@ class Library(private val ctx: Context) {
 
     /** Runs one long job at a time and passes its result, or the error, to [say]. */
     fun work(say: (String) -> Unit, block: suspend ((Int, Int) -> Unit) -> String) {
-        if (job.value != null) return
-        job.value = Job(0, 0)
+        if (!job.compareAndSet(null, Job(0, 0))) return say(ctx.getString(com.riyadm.openacr.R.string.busy))
         Graph.scope.launch { val m = try { block { a, b -> job.value = Job(a, b) } } catch (e: Exception) { e.message ?: e.javaClass.simpleName } catch (_: OutOfMemoryError) { ctx.getString(com.riyadm.openacr.R.string.no_space) } finally { job.value = null }; say(m) }
     }
 
@@ -171,7 +170,9 @@ class Library(private val ctx: Context) {
 
     private suspend fun add(found: List<Found>, progress: (Int, Int) -> Unit, extra: (String) -> JSONObject?): Int {
         val known = dao.uris().toHashSet()
-        val fresh = found.filter { it.uri !in known && it.size > 0 }
+        // The same file has another address when it is reached through another folder.
+        Graph.db.query("SELECT fileName, sizeBytes FROM recordings", null).use { while (it.moveToNext()) known += "${it.getString(0)}|${it.getLong(1)}" }
+        val fresh = found.filter { it.uri !in known && "${it.name}|${it.size}" !in known && it.size > 0 }
         var done = 0
         var added = 0
         for (part in fresh.chunked(50)) {
@@ -275,7 +276,7 @@ class Library(private val ctx: Context) {
     private fun readRule(j: JsonReader): Rule? {
         var number = ""; var name: String? = null; var mode = RuleMode.DEFAULT; var star = false
         j.beginObject()
-        while (j.hasNext()) when (j.nextName()) { "number" -> number = j.nextString(); "name" -> name = j.nextString(); "record" -> mode = RuleMode.entries.firstOrNull { it.name == j.nextString() } ?: RuleMode.DEFAULT; "star" -> star = j.nextBoolean(); else -> j.skipValue() }
+        while (j.hasNext()) when (j.nextName()) { "number" -> number = j.nextString(); "name" -> name = j.nextString(); "record" -> { val m = j.nextString(); mode = RuleMode.entries.firstOrNull { it.name == m } ?: RuleMode.DEFAULT }; "star" -> star = j.nextBoolean(); else -> j.skipValue() }
         j.endObject()
         return Names.key(number)?.let { Rule(it, number, name, mode, star) }
     }
@@ -323,7 +324,7 @@ class Library(private val ctx: Context) {
                 val temp = File(ctx.cacheDir, "move-$id")
                 try {
                     store.open(r.uri).use { a -> temp.outputStream().use { a.copyTo(it) } }
-                    val s = store.save(temp, r.fileName.substringBeforeLast('.'), r.fileName.substringAfterLast('.', "m4a"), r.mime)
+                    val s = store.save(temp, r.fileName.substringBeforeLast('.'), r.fileName.substringAfterLast('.', "m4a"), r.mime, onlyThere = true)
                     dao.update(r.copy(uri = s.uri, fileName = s.name, sizeBytes = s.size))
                     store.delete(r.uri)
                     moved++

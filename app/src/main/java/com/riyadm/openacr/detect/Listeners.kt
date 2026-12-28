@@ -77,21 +77,36 @@ class CallNotificationListener : NotificationListenerService() {
         running = true
         Graph.prefs.hadListener.value = true
         AudioModeWatch.hold(this)
-        runCatching { activeNotifications?.forEach(::look) }
+        runCatching {
+            val all = activeNotifications ?: return
+            all.forEach(::look)
+            val there = all.map { it.key }
+            calls.keys.filter { it !in there }.forEach(::gone)
+        }
     }
 
-    override fun onListenerDisconnected() { if (running) { running = false; calls.clear(); AudioModeWatch.release() } }
+    override fun onListenerDisconnected() {
+        if (!running) return
+        running = false
+        AudioModeWatch.release()
+        // Usually it is connected again in a moment. If not, what it reported last must not count forever.
+        main.postDelayed({ if (!running) calls.keys.toList().forEach(::gone) }, 15_000)
+    }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) { sbn?.let(::look) }
 
-    override fun onNotificationRemoved(sbn: StatusBarNotification?) { if (sbn != null && calls.remove(sbn.key) != null) Graph.brain.onNotificationGone(sbn.key) }
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) { sbn?.key?.let(::gone) }
+
+    private fun gone(key: String) { if (calls.remove(key) != null) Graph.brain.onNotificationGone(key) }
 
     private fun look(sbn: StatusBarNotification) {
         if (sbn.packageName == packageName) return
         val n = sbn.notification ?: return
         val style = n.extras.getString(Notification.EXTRA_TEMPLATE).orEmpty().endsWith("CallStyle")
         val isCall = style || n.category == Notification.CATEGORY_CALL && (n.flags and (Notification.FLAG_ONGOING_EVENT or Notification.FLAG_FOREGROUND_SERVICE) != 0 || n.fullScreenIntent != null)
-        if (!isCall || sbn.packageName in DIALERS) return
+        // The same notification may turn into an ordinary one when the call is over.
+        if (!isCall) return gone(sbn.key)
+        if (sbn.packageName in DIALERS) return
         if (sbn.packageName !in VoipApps.known && isDialer(sbn.packageName)) return
         val person = if (Build.VERSION.SDK_INT >= 31) @Suppress("DEPRECATION") n.extras.getParcelable<android.app.Person>(Notification.EXTRA_CALL_PERSON)?.name?.toString() else null
         val title = n.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim()
@@ -107,6 +122,7 @@ class CallNotificationListener : NotificationListenerService() {
     companion object {
         @Volatile var running = false
             private set
+        private val main by lazy { Handler(Looper.getMainLooper()) }
         private val calls = HashMap<String, String>()
         private val DIALERS = setOf("com.android.dialer", "com.google.android.dialer", "com.samsung.android.incallui", "com.samsung.android.dialer", "com.android.incallui", "com.android.server.telecom", "com.android.phone")
         fun showsCall(pkg: String?) = pkg != null && calls.containsValue(pkg)

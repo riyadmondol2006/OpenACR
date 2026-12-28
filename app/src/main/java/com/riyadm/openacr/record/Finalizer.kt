@@ -31,14 +31,14 @@ object Finalizer {
                     it.write(pts, r.data)
                     prev = last; last = pts; packets++
                 }
-                JournalWriter.EVENT -> events += r.ptsUs to r.json()
+                JournalWriter.EVENT -> r.json().let { if (!Parts.isEdge(it)) events += r.ptsUs to it else peaks = null }
                 JournalWriter.PEAKS -> peaks = r.data
             }
         } finally { writer?.close() }
         val rate = fmt?.optInt("rate") ?: 0
         val ch = fmt?.optInt("channels") ?: 1
         val tail = if (last > 0 && prev in 0 until last) last - prev else 0
-        val duration = if (format.codec == Format.PCM && rate > 0) (target.length() - 44).coerceAtLeast(0) * 1000 / (rate * ch * 2) else if (last < 0) 0 else (last + tail) / 1000
+        val duration = writer?.ms ?: if (last < 0) 0 else (last + tail) / 1000
         return Result(duration, packets, peaks, events, rate, ch)
     }
 
@@ -46,7 +46,7 @@ object Finalizer {
         target.delete()
         return when (format.codec) {
             Format.PCM -> WavWriter(target, f.getInt("rate"), f.getInt("channels"))
-            MediaFormat.MIMETYPE_AUDIO_AMR_NB -> RawWriter(target, "#!AMR\n".toByteArray())
+            MediaFormat.MIMETYPE_AUDIO_AMR_NB -> AmrWriter(target)
             MediaFormat.MIMETYPE_AUDIO_FLAC -> FlacWriter(target, f)
             MediaFormat.MIMETYPE_AUDIO_OPUS -> MuxWriter(target, MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG, f)
             else -> MuxWriter(target, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4, f)
@@ -54,7 +54,15 @@ object Finalizer {
     }
 
 
-    interface PacketWriter { fun write(ptsUs: Long, data: ByteArray); fun close() }
+    private const val GAP_MS = 150
+    private const val MAX_GAP_MS = 900_000L
+
+    interface PacketWriter {
+        fun write(ptsUs: Long, data: ByteArray)
+        fun close()
+        /** The length of what was written, where it does not follow from the timestamps. */
+        val ms: Long? get() = null
+    }
 
     private class MuxWriter(target: File, kind: Int, f: JSONObject) : PacketWriter {
         private val mux = MediaMuxer(target.path, kind)
@@ -78,10 +86,23 @@ object Finalizer {
         override fun close() { try { if (written > 0) mux.stop() } finally { mux.release() } }
     }
 
-    private class RawWriter(target: File, head: ByteArray) : PacketWriter {
-        private val out = target.outputStream().buffered(64 * 1024).apply { write(head) }
-        override fun write(ptsUs: Long, data: ByteArray) = out.write(data)
+    /** AMR files have no timestamps, so a gap has to be filled for everything after it to stay in its place. */
+    class AmrWriter(target: File) : PacketWriter {
+        private val out = target.outputStream().buffered(64 * 1024).apply { write("#!AMR\n".toByteArray()) }
+        override var ms = 0L
+            private set
+
+        override fun write(ptsUs: Long, data: ByteArray) {
+            val gap = ptsUs / 1000 - ms
+            if (gap > GAP_MS) repeat((minOf(gap, MAX_GAP_MS) / 20).toInt()) { out.write(0x7C); ms += 20 }
+            out.write(data)
+            var i = 0
+            while (i < data.size) { i += 1 + SIZES[data[i].toInt() shr 3 and 15]; ms += 20 }
+        }
+
         override fun close() = out.close()
+
+        private companion object { val SIZES = intArrayOf(12, 13, 15, 17, 19, 20, 26, 31, 5, 0, 0, 0, 0, 0, 0, 0) }
     }
 
     /** FLAC keeps the length in its header, which is only known at the end. Without it players cannot seek. */
@@ -115,7 +136,15 @@ object Finalizer {
     class WavWriter(target: File, private val rate: Int, private val channels: Int) : PacketWriter {
         private val file = RandomAccessFile(target, "rw").apply { setLength(0); write(ByteArray(44)) }
         private var size = 0L
-        override fun write(ptsUs: Long, data: ByteArray) { file.write(data); size += data.size }
+        override val ms get() = size * 1000 / (rate * channels * 2)
+
+        override fun write(ptsUs: Long, data: ByteArray) {
+            val gap = ptsUs / 1000 - ms
+            if (gap > GAP_MS) { val tenth = ByteArray(rate / 10 * channels * 2); repeat((minOf(gap, MAX_GAP_MS) / 100).toInt()) { file.write(tenth); size += tenth.size } }
+            file.write(data)
+            size += data.size
+        }
+
         override fun close() {
             val h = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
             h.put("RIFF".toByteArray()).putInt((36 + size).toInt()).put("WAVEfmt ".toByteArray()).putInt(16).putShort(1).putShort(channels.toShort())

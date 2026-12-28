@@ -11,6 +11,7 @@ import com.riyadm.openacr.priv.Wire
 import com.riyadm.openacr.record.JournalReader
 import com.riyadm.openacr.record.JournalWriter
 import com.riyadm.openacr.record.Finalizer
+import com.riyadm.openacr.record.Parts
 import com.riyadm.openacr.update.Versions
 import com.riyadm.openacr.util.Secrets
 import org.json.JSONArray
@@ -68,6 +69,27 @@ class FileTest {
                 assertEquals(n + 1, JournalReader(f).records().count { it.type == JournalWriter.PACKET })
             }
         }
+    }
+
+    @Test fun joiningCanBeCutOffAndRepeated() {
+        val whole = journal(5).readBytes()
+        val f = tmp.newFile()
+        fun add(name: String, n: Int, dieAfter: Int = 99) = runCatching { Parts.add(f, name) { w -> repeat(n) { if (it == dieAfter) error("killed"); w.packet(1_000_000L + it, ByteBuffer.wrap(byteArrayOf(7)), 1) } } }
+        fun packets() = JournalReader(f).records().count { it.type == JournalWriter.PACKET }
+        f.writeBytes(whole.copyOf(whole.size - 50))
+        assertEquals(4, packets())
+        add("b", 10, dieAfter = 6); assertFalse(Parts.holds(f, "b"))
+        f.writeBytes(f.readBytes().let { it.copyOf(it.size - 2) })
+        add("b", 10); assertTrue(Parts.holds(f, "b")); assertEquals(14, packets())
+        add("b", 10); assertEquals("not twice", 14, packets())
+        add("c", 3, dieAfter = 1); add("d", 2); assertEquals("the leftover of another part goes too", 16, packets())
+    }
+
+    @Test fun gapsAreFilledWhereFilesHaveNoTimestamps() {
+        val a = tmp.newFile(); Finalizer.AmrWriter(a).apply { write(0, ByteArray(64) { if (it % 32 == 0) 0x3C else 1 }); write(2_000_000, ByteArray(32).also { it[0] = 0x3C }); assertEquals(2020L, ms); close() }
+        assertEquals(6 + 64 + 98 + 32, a.length().toInt())
+        val w = tmp.newFile(); Finalizer.WavWriter(w, 16000, 2).apply { write(0, ByteArray(64_000)); write(3_000_000, ByteArray(64_000)); assertEquals(4000L, ms); close() }
+        assertEquals(44 + 4 * 64_000, w.length().toInt())
     }
 
     @Test fun journalIgnoresGarbage() { val f = tmp.newFile().apply { writeBytes(Random(1).nextBytes(5000)) }; assertEquals(0, JournalReader(f).records().count()); assertNull(JournalReader(f).header()) }

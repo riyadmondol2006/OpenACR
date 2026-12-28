@@ -52,11 +52,17 @@ class Recorder(private val ctx: Context) {
     private val journalDir = File(ctx.filesDir, "journal").apply { mkdirs() }
     private val workDir = File(ctx.cacheDir, "finish").apply { mkdirs() }
     private val finishing = Mutex()
+    private val collecting = Mutex()
     /** Recordings that are still being written or saved by their own thread. */
     private val busy = ConcurrentHashMap.newKeySet<String>()
     /** True until everything recorded so far is safely in the library. */
     val saving get() = busy.isNotEmpty()
     private var failures = 0
+    /** The chosen encoder broke down right after it started, so this process uses the one that cannot. */
+    @Volatile private var plain = false
+    /** True while the audio mode is one that OpenACR set itself. */
+    @Volatile var holdsMode = false
+        private set
 
     private val _live = MutableStateFlow<Live?>(null)
     val live: StateFlow<Live?> = _live
@@ -79,6 +85,7 @@ class Recorder(private val ctx: Context) {
     fun stop() {
         val s = session ?: return
         session = null
+        failures = 0
         _live.value = null
         levels.value = 0f to 0f
         s.end()
@@ -108,10 +115,11 @@ class Recorder(private val ctx: Context) {
     /** A recording that broke down during a call is replaced by a new one, after a pause that grows if it keeps happening. */
     private fun again(info: CallInfo, lastedMs: Long) {
         failures = if (lastedMs > 30_000) 0 else failures + 1
-        val wait = (1000L shl failures.coerceAtMost(5)).coerceAtMost(30_000)
+        val wait = (500L shl failures.coerceAtMost(6)).coerceAtMost(30_000)
+        val call = Graph.director.call.value?.startedAt ?: return
         Graph.scope.launch(Dispatchers.Main) {
             delay(wait)
-            if (Graph.director.call.value != null && !active && start(info.copy(startedAt = System.currentTimeMillis()))) RecordingService.raise(ctx)
+            if (Graph.director.call.value?.startedAt == call && !active && start(info.copy(startedAt = System.currentTimeMillis()))) RecordingService.raise(ctx)
         }
     }
 
@@ -119,8 +127,8 @@ class Recorder(private val ctx: Context) {
         private val id = "r" + java.lang.Long.toString(System.currentTimeMillis(), 36)
         private val file = File(journalDir, "$id.oaj").also { busy += id }
         /** The recording of the same call that a crash cut off a moment ago. Both become one in the end. */
-        private val continues = if (info.manual) null else journalDir.listFiles { f -> f.name.endsWith(".oaj") && f.nameWithoutExtension !in busy && System.currentTimeMillis() - f.lastModified() < 90_000 }?.maxByOrNull { it.lastModified() }?.nameWithoutExtension
-            ?.takeIf { p -> JournalReader(File(journalDir, "$p.oaj")).header()?.optJSONObject("info")?.optString("kind") == info.kind.name }?.also { busy += it }
+        private val continues = if (info.manual || !(if (plain) Format.WAV else Format.of(Graph.prefs.format.value)).joins) null else journalDir.listFiles { f -> f.name.endsWith(".oaj") && f.nameWithoutExtension !in busy && System.currentTimeMillis() - f.lastModified() < 90_000 }?.maxByOrNull { it.lastModified() }?.nameWithoutExtension
+            ?.takeIf { p -> JournalReader(File(journalDir, "$p.oaj")).header()?.optJSONObject("info")?.let { runCatching { CallInfo(it) }.getOrNull() }?.sameCall(info) == true }?.also { busy += it }
         @Volatile private var running = true
         @Volatile var unwanted = false
         @Volatile var upgrade = false
@@ -129,7 +137,7 @@ class Recorder(private val ctx: Context) {
         private var source: PcmSource? = null
         private val p = Graph.prefs
         private val phone = info.kind == Kind.PHONE
-        private var format = Format.of(p.format.value).takeIf { it in Format.supported } ?: Format.AUTO
+        private var format = if (plain) Format.WAV else Format.of(p.format.value).takeIf { it in Format.supported } ?: Format.AUTO
         private var rate = 16000
         private var outChannels = 1
         private var levelers = emptyList<VoiceLeveler>()
@@ -161,6 +169,7 @@ class Recorder(private val ctx: Context) {
                 if (running) record()
             } catch (t: Throwable) {
                 Log.e(TAG, "recording failed", t)
+                if (t is EncoderFailed && SystemClock.elapsedRealtime() - until0 - delayMs < 30_000) plain = true
                 Graph.log.add("error", "Recording stopped: ${t.message}")
                 _live.value = _live.value?.copy(problem = true)
             } finally {
@@ -203,8 +212,8 @@ class Recorder(private val ctx: Context) {
             val wanted = info.kind != Kind.MIC
             // A phone may have put the app to sleep, or restarted it for this very call. The engine is worth a short wait.
             if (wanted && Privileged.method != null && !Privileged.ready) runBlocking { Privileged.awaitReady(1500) }
-            climb(Privileged.daemon?.takeIf { wanted && Privileged.ready })
             upgrade = false
+            climb(Privileged.daemon?.takeIf { wanted && Privileged.ready })
             rate = when { format.rate > 0 -> format.rate; info.kind == Kind.PHONE -> 16000; else -> 24000 }
             startNs = System.nanoTime()
             open(ladder.current)
@@ -295,7 +304,8 @@ class Recorder(private val ctx: Context) {
             if (!r.shell || r == Rung.SHELL_MIC) {
                 if ((if (phone) p.speakerPhone else p.speakerVoip).value && !headset && !audio.isSpeakerphoneOn) { audio.isSpeakerphoneOn = true; undo += { audio.isSpeakerphoneOn = false } }
                 val m = if (phone && p.forceCommMode.value) AudioManager.MODE_IN_COMMUNICATION else if (!phone && p.forceCallMode.value) AudioManager.MODE_IN_CALL else null
-                if (m != null) { val before = audio.mode; runCatching { audio.mode = m }; undo += { runCatching { audio.mode = before } } }
+                // The normal mode only takes back this app's own wish. What the phone or another app asked for stays.
+                if (m != null) { holdsMode = true; runCatching { audio.mode = m }; undo += { runCatching { audio.mode = AudioManager.MODE_NORMAL }; holdsMode = false } }
             }
             if (p.maxVolume.value && !headset) {
                 val st = AudioManager.STREAM_VOICE_CALL
@@ -352,11 +362,13 @@ class Recorder(private val ctx: Context) {
             val due = (System.nanoTime() - startNs) / 1000 * rate / 1_000_000 - framesOut - frames
             if (due > rate * 7L / 10) {
                 val hole = ShortArray(rate / 10 * outChannels)
-                repeat((due / (rate / 10)).toInt().coerceAtMost(600)) { e.feed(hole, rate / 10); framesOut += rate / 10; for (ch in 0 until outChannels) peaks.add(0) }
+                repeat((due / (rate / 10)).toInt().coerceAtMost(600)) { e.put(hole, rate / 10); framesOut += rate / 10; for (ch in 0 until outChannels) peaks.add(0) }
             }
-            e.feed(pcm, frames)
+            e.put(pcm, frames)
             framesOut += frames
         }
+
+        private fun Encoder.put(pcm: ShortArray, frames: Int) = try { feed(pcm, frames) } catch (e: IOException) { throw e } catch (t: Exception) { throw EncoderFailed(t) }
 
         private fun arrange(c: Chunk, frames: Int, split: Boolean): ShortArray = when {
             c.channels == outChannels -> c.pcm
@@ -403,6 +415,8 @@ class Recorder(private val ctx: Context) {
         private inner class Idle : PcmSource() { init { ended = true }; override fun close() {} }
     }
 
+    private class EncoderFailed(cause: Throwable) : IllegalStateException("The encoder failed: ${cause.message}", cause)
+
     class Summary(val health: Health, val method: String?, val split: Boolean?)
 
     private fun route(): String {
@@ -424,14 +438,22 @@ class Recorder(private val ctx: Context) {
             if (!journal.exists()) return@withContext
             val head = JournalReader(journal).header()
             val side = File(journal.path.removeSuffix(".oaj") + ".json")
-            fun drop() { journal.delete(); side.delete() }
+            val facts = runCatching { JSONObject(side.readText()) }.getOrNull() ?: JSONObject()
+            // A file that keeps failing the last check is better in the library than nowhere. Its source is kept for a while.
+            val tries = facts.optInt("tries")
+            fun drop() { if (tries < 3 || !journal.renameTo(File(journal.path + ".kept"))) journal.delete(); side.delete() }
             if (head == null) return@withContext drop()
             val format = Format.of(head.optString("format"))
-            var info = fallback ?: runCatching { CallInfo(JSONObject(side.readText()).getJSONObject("info")) }.getOrNull() ?: CallInfo(head.getJSONObject("info"))
+            var info = fallback ?: runCatching { CallInfo(facts.getJSONObject("info")) }.getOrNull() ?: CallInfo(head.getJSONObject("info"))
             workDir.mkdirs()
             val temp = File(workDir, journal.nameWithoutExtension + "." + format.ext)
             if (workDir.usableSpace < journal.length() + 10_000_000) throw IOException("the phone is full")
-            val res = try { Finalizer.build(journal, format, temp).also { verify(temp, format, it) } } catch (t: Throwable) { temp.delete(); throw t }
+            val res = try { Finalizer.build(journal, format, temp).also { if (tries < 3) verify(temp, format, it) } } catch (t: Throwable) {
+                temp.delete()
+                if (fallback != null && !facts.has("info")) facts.put("info", fallback.json())
+                runCatching { side.writeText(facts.put("tries", tries + 1).toString()) }
+                throw t
+            }
             if (res.packets == 0 || temp.length() == 0L) {
                 temp.delete(); drop()
                 if (info.kind != Kind.MIC && live) Graph.log.add("error", "A call produced no audio at all")
@@ -454,22 +476,19 @@ class Recorder(private val ctx: Context) {
     private suspend fun join(later: File): File = withContext(Dispatchers.IO) {
         val h = JournalReader(later).header() ?: return@withContext later
         val before = h.optString("continues").ifEmpty { return@withContext later }
-        var first = File(journalDir, "$before.oaj")
-        if (!first.exists()) return@withContext later
+        // The part before may itself have been joined to an even earlier one already.
+        var first = File(journalDir, "$before.oaj").takeIf { it.exists() } ?: journalDir.listFiles { f -> f.name.endsWith(".oaj") && f != later }.orEmpty().firstOrNull { Parts.holds(it, before) } ?: return@withContext later
         Privileged.daemon?.takeIf { Privileged.ready }?.let { collectSpools(it, before) }
         first = join(first)
         val g = JournalReader(first).header() ?: return@withContext later
         if (listOf("format", "rate", "channels").any { g.opt(it) != h.opt(it) }) return@withContext later
         val shift = (h.optLong("t0") - g.optLong("t0")).coerceAtLeast(0) * 1000
-        val keep = JournalReader(first).intactLength()
-        java.io.RandomAccessFile(first, "rw").use { it.setLength(keep) }
-        val w = JournalWriter(first, JSONObject(), append = true)
-        try {
+        Parts.add(first, later.nameWithoutExtension) { w ->
             for (r in JournalReader(later).records()) when (r.type) {
                 JournalWriter.PACKET -> w.packet(r.ptsUs + shift, ByteBuffer.wrap(r.data), r.data.size)
-                JournalWriter.EVENT -> w.event(r.ptsUs + shift, r.json())
+                JournalWriter.EVENT -> r.json().let { if (!Parts.isEdge(it)) w.event(r.ptsUs + shift, it) }
             }
-        } finally { w.close() }
+        }
         // What became known about the caller later is worth more than what the first part knew.
         val side = File(later.path.removeSuffix(".oaj") + ".json")
         runCatching {
@@ -494,15 +513,20 @@ class Recorder(private val ctx: Context) {
         // While a call goes on, its earlier part is still needed.
         val talking = audio.mode.let { it == AudioManager.MODE_IN_CALL || it == AudioManager.MODE_IN_COMMUNICATION }
         if (active || talking || Graph.director.call.value != null) return
-        Privileged.daemon?.takeIf { Privileged.ready }?.let { collectSpools(it) }
-        recover()
+        collecting.withLock {
+            Privileged.daemon?.takeIf { Privileged.ready }?.let { collectSpools(it) }
+            // Parts that could not be joined are finished on their own in the second round.
+            val tried = HashSet<String>()
+            repeat(2) { recover(tried) }
+            journalDir.listFiles { f -> f.name.endsWith(".kept") && System.currentTimeMillis() - f.lastModified() > 30 * 86_400_000L }?.forEach { it.delete() }
+        }
     }
 
     /** Finishes recordings that were cut off by a crash, a killed process or an empty battery. */
-    private suspend fun recover() {
-        val files = journalDir.listFiles { f -> f.name.endsWith(".oaj") && f.nameWithoutExtension !in busy }.orEmpty().sortedBy { it.name }
+    private suspend fun recover(tried: MutableSet<String>) {
+        val files = journalDir.listFiles { f -> f.name.endsWith(".oaj") && f.nameWithoutExtension !in busy && f.name !in tried }.orEmpty().sortedBy { it.name }
         val continued = files.mapNotNull { JournalReader(it).header()?.optString("continues") }.toSet()
-        for (f in files) if (f.nameWithoutExtension !in continued) runCatching { finish(join(f), null, null, false) }.onFailure { Log.w(TAG, "recover ${f.name}", it) }
+        for (f in files) if (f.nameWithoutExtension !in continued) runCatching { tried += f.name; finish(join(f), null, null, false) }.onFailure { Log.w(TAG, "recover ${f.name}", it) }
     }
 
     /** Adds audio the engine kept while the app was gone to the recording it belongs to. */
@@ -510,8 +534,7 @@ class Recorder(private val ctx: Context) {
         for (name in runCatching { d.spools() }.getOrNull().orEmpty()) runCatching {
             val id = name.substringBefore('-')
             if (if (only != null) id != only else id in busy) return@runCatching
-            finishing.withLock { ParcelFileDescriptor.AutoCloseInputStream(d.openSpool(name)).use { append(name, it) } }
-            d.dropSpool(name)
+            finishing.withLock { ParcelFileDescriptor.AutoCloseInputStream(d.openSpool(name)).use { append(name, it) }; d.dropSpool(name) }
             Graph.log.add("engine", "Recovered part of a call the phone had interrupted")
         }.onFailure { Log.w(TAG, "spool $name", it) }
     }
@@ -522,41 +545,49 @@ class Recorder(private val ctx: Context) {
         val meta = JSONObject(first.text())
         val inRate = meta.getInt("rate")
         val id = meta.getString("session")
-        val file = File(journalDir, "$id.oaj")
+        var file = File(journalDir, "$id.oaj")
+        // Sound of some formats cannot be added to later. It becomes a recording of its own then.
+        if (JournalReader(file).header()?.let { !Format.of(it.optString("format")).joins } == true) file = File(journalDir, "${id}x.oaj")
         var base = 0L
         var fmt = Format.AUTO
         var ch = 2
         var csd = false
-        val fresh = !file.exists()
-        if (!fresh) {
-            val keep = JournalReader(file).intactLength()
-            java.io.RandomAccessFile(file, "rw").use { it.setLength(keep) }
+        if (JournalReader(file).header() == null) {
+            // The earlier part was finished already, so this becomes a recording of its own.
+            val info = CallInfo(if (meta.optBoolean("voip")) Kind.VOIP else Kind.PHONE, Regex("-(\\d+)\\.spool").find(name)?.groupValues?.get(1)?.toLongOrNull() ?: System.currentTimeMillis())
+            JournalWriter(file, JSONObject().put("session", id).put("format", fmt.id).put("rate", inRate).put("channels", ch).put("offset", meta.optLong("atMs")).put("info", info.json())).close()
+        }
+        val head = JournalReader(file).header() ?: throw IOException("damaged journal")
+        fmt = Format.of(head.optString("format")); ch = head.getInt("channels")
+        Parts.add(file, name) { j ->
             JournalReader(file).records().forEach { r ->
                 if (r.type == JournalWriter.CSD) csd = true
                 if (r.type == JournalWriter.PACKET) base = r.ptsUs + 20_000
             }
-            JournalReader(file).header()?.let { fmt = Format.of(it.optString("format")); ch = it.getInt("channels") }
+            val enc = Encoder(fmt, inRate, ch, object : Encoder.Sink {
+                override fun onFormat(json: JSONObject) { if (!csd) j.csd(json) }
+                override fun onPacket(ptsUs: Long, data: ByteBuffer, length: Int) = j.packet(ptsUs, data, length)
+            })
+            enc.basePtsUs = maxOf(base, (meta.optLong("atMs") - head.optLong("offset")) * 1000)
+            while (true) {
+                val f = Wire.read(s) ?: break
+                if (f.type != Wire.PCM) continue
+                val pcm = f.samples()
+                val n = pcm.size / 2
+                enc.feed(if (ch == 2) pcm else ShortArray(n) { ((pcm[it * 2] + pcm[it * 2 + 1])).coerceIn(-32768, 32767).toShort() }, n)
+            }
+            enc.finish()
         }
-        // The earlier part was finished already, so this becomes a recording of its own.
-        val info = CallInfo(if (meta.optBoolean("voip")) Kind.VOIP else Kind.PHONE, Regex("-(\\d+)\\.spool").find(name)?.groupValues?.get(1)?.toLongOrNull() ?: System.currentTimeMillis())
-        val j = JournalWriter(file, JSONObject().put("session", id).put("format", fmt.id).put("rate", inRate).put("channels", ch).put("info", info.json()), append = !fresh)
-        val enc = Encoder(fmt, inRate, ch, object : Encoder.Sink {
-            override fun onFormat(json: JSONObject) { if (!csd) j.csd(json) }
-            override fun onPacket(ptsUs: Long, data: ByteBuffer, length: Int) = j.packet(ptsUs, data, length)
-        })
-        enc.basePtsUs = maxOf(base, if (fresh) 0 else meta.optLong("atMs") * 1000)
-        while (true) {
-            val f = Wire.read(s) ?: break
-            if (f.type != Wire.PCM) continue
-            val pcm = f.samples()
-            val n = pcm.size / 2
-            enc.feed(if (ch == 2) pcm else ShortArray(n) { ((pcm[it * 2] + pcm[it * 2 + 1])).coerceIn(-32768, 32767).toShort() }, n)
-        }
-        enc.finish()
-        j.close()
     }
 
     companion object { private const val TAG = "OpenACR.recorder" }
+}
+
+/** Whether two recordings a moment apart belong to one call that was interrupted, and not to two calls in a row. */
+fun CallInfo.sameCall(o: CallInfo): Boolean {
+    fun differ(a: Any?, b: Any?) = a != null && b != null && a != b
+    return kind == o.kind && !differ(Names.key(number), Names.key(o.number)) && !differ(appPackage, o.appPackage) && !differ(sim, o.sim) &&
+        (kind == Kind.PHONE && logAfter == o.logAfter || kind != Kind.PHONE && !differ(name, o.name))
 }
 
 fun CallInfo.json(): JSONObject = JSONObject().put("kind", kind.name).put("at", startedAt).put("direction", direction.name).putOpt("number", number).putOpt("name", name).putOpt("app", appPackage).putOpt("sim", sim).put("logAfter", logAfter)

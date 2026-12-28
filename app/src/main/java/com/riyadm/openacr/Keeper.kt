@@ -122,11 +122,11 @@ class Keeper(private val ctx: Context) {
     }
 
     /** Brings the engine back once the phone is on Wi-Fi, which pairing needs for a moment after a restart. */
-    fun restartEngine() {
+    fun restartEngine(waitSeconds: Long = 0) {
         if (Privileged.method == null) return
         // Wireless debugging needs Wi-Fi, but not the internet, and a hotspot of another phone will do.
         val c = if (Privileged.method != Privileged.Method.ADB) Constraints() else if (Build.VERSION.SDK_INT >= 28) Constraints.Builder().setRequiredNetworkRequest(NetworkRequest.Builder().removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), NetworkType.CONNECTED).build() else Constraints(requiredNetworkType = NetworkType.CONNECTED)
-        WorkManager.getInstance(ctx).enqueueUniqueWork("engine", ExistingWorkPolicy.REPLACE, OneTimeWorkRequestBuilder<EngineWorker>().setConstraints(c).setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build())
+        WorkManager.getInstance(ctx).enqueueUniqueWork("engine", ExistingWorkPolicy.REPLACE, OneTimeWorkRequestBuilder<EngineWorker>().setInitialDelay(waitSeconds, TimeUnit.SECONDS).setConstraints(c).setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build())
     }
 }
 

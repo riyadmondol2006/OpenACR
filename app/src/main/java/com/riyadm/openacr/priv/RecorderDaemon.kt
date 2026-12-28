@@ -10,6 +10,7 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
 import android.media.AudioRecordingConfiguration
+import android.media.MediaRecorder
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
@@ -37,7 +38,7 @@ class RecorderDaemon(private val pkg: String, private val appUid: Int, private v
     private val audio = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val sources = Sources(ctx)
     /** Other apps may look into the shell's folder, so this one is closed to everybody else. One per installation, for phones with several users. */
-    private val spoolDir = File("/data/local/tmp/openacr-$appUid").apply { mkdirs(); runCatching { Os.chmod(path, 448) /* 0700 */ }.onFailure { Log.w(ShellEnv.TAG, "spool folder", it) } }
+    private val spoolDir = File("/data/local/tmp/openacr-$appUid").apply { mkdirs(); runCatching { Os.chmod(path, 448) /* 0700 */; if (Process.myUid() == 0) Os.chown(path, SHELL_UID, SHELL_UID) }.onFailure { Log.w(ShellEnv.TAG, "spool folder", it) } }
     private val startLock = Any()
     private var capture: Capture? = null
     private var client: IBinder? = null
@@ -82,7 +83,7 @@ class RecorderDaemon(private val pkg: String, private val appUid: Int, private v
     private fun callingApp(): String? {
         fun ours(uid: Int) = uid == Process.myUid() || uid == appUid || uid < Process.FIRST_APPLICATION_UID
         val byMic = runCatching {
-            audio.activeRecordingConfigurations.filter { it.clientAudioSource != HOTWORD }.firstNotNullOfOrNull { c ->
+            audio.activeRecordingConfigurations.filter { it.clientAudioSource != HOTWORD }.sortedBy { it.clientAudioSource != MediaRecorder.AudioSource.VOICE_COMMUNICATION }.firstNotNullOfOrNull { c ->
                 val uid = c.javaClass.getMethod("getClientUid").invoke(c) as Int
                 if (ours(uid)) null else (c.javaClass.getMethod("getClientPackageName").invoke(c) as? String)?.takeIf { it.isNotEmpty() } ?: ctx.packageManager.getPackagesForUid(uid)?.firstOrNull()
             }
@@ -148,7 +149,8 @@ class RecorderDaemon(private val pkg: String, private val appUid: Int, private v
             try {
                 val out = ParcelFileDescriptor.AutoCloseOutputStream(write)
                 lateinit var c: Capture
-                val abandoned = { !inCall() && (c.orphaned || synchronized(this) { client } == null) }
+                // Some apps call without telling the audio system. The microphone gives them away.
+                val abandoned = { !inCall() && (c.orphaned || synchronized(this) { client } == null) && (c.orphanedMs > 600_000 || callingApp() == null) }
                 c = Capture(sources, session, Rung.of(rung) ?: error("rung"), rate, nativeRate, out, spoolDir, { runCatching(abandoned).getOrDefault(false) }) { ended -> synchronized(this) { if (capture === ended) capture = null } }
                 synchronized(this) { capture = c }
             } catch (t: Throwable) { runCatching { read.close() }; runCatching { write.close() }; throw t }
@@ -225,6 +227,7 @@ class RecorderDaemon(private val pkg: String, private val appUid: Int, private v
     companion object {
         const val ACTION_CALL_AUDIO = "com.riyadm.openacr.CALL_AUDIO"
         const val APP_NS = "com.riyadm.openacr"
+        private const val SHELL_UID = 2000
         private const val HOTWORD = 1999 // the "Hey Google" listener, which never means a call
         private val SAFE = Regex("[A-Za-z0-9_-]{1,80}(\\.spool)?")
         private val PERMISSIONS = listOf("RECORD_AUDIO", "READ_PHONE_STATE", "READ_CALL_LOG", "READ_CONTACTS", "POST_NOTIFICATIONS")

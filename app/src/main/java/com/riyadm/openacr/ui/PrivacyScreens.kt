@@ -43,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
@@ -142,7 +143,7 @@ fun PrivacySettings(back: () -> Unit) {
     val ask = rememberPermission { if (Graph.geo.allowed) { p.geotag.value = true; if (Build.VERSION.SDK_INT >= 29) background(arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION)) } }
     val snack = LocalSnack.current
     val main = LocalMainScope.current
-    val refreshed = stringResource(R.string.t_x_addresses_updated)
+    val res = LocalResources.current
     Page(stringResource(R.string.t_privacy_and_lock), back) {
         item {
             Group(stringResource(R.string.t_lock)) {
@@ -160,7 +161,7 @@ fun PrivacySettings(back: () -> Unit) {
                 Toggle(stringResource(R.string.t_remember_where_calls_took_place), stringResource(R.string.t_kept_only_on_this_phone), geo) { on -> if (!on) p.geotag.value = false else if (Graph.geo.allowed) p.geotag.value = true else ask(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)) }
                 if (geo) {
                     Divide(); Toggle(stringResource(R.string.t_save_power), stringResource(R.string.t_use_the_last_known_place_instead), p.geoPassive)
-                    Divide(); Item(stringResource(R.string.t_look_up_addresses_again), stringResource(R.string.t_for_example_after_changing_the_phones), onClick = { Graph.library.work({ m -> main.launch { snack.showSnackbar(m) } }) { refreshed.format(Graph.geo.refreshAll()) } })
+                    Divide(); Item(stringResource(R.string.t_look_up_addresses_again), stringResource(R.string.t_for_example_after_changing_the_phones), onClick = { Graph.library.work({ m -> main.launch { snack.showSnackbar(m) } }) { val n = Graph.geo.refreshAll(); res.getQuantityString(R.plurals.x_addresses_updated, n, n) } })
                 }
             }
         }

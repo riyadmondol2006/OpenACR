@@ -1,6 +1,8 @@
 package com.riyadm.openacr.ui
 
 import android.content.Context
+import android.text.BidiFormatter
+import android.text.TextDirectionHeuristics
 import android.text.format.DateUtils
 import android.text.format.Formatter
 import com.riyadm.openacr.R
@@ -19,11 +21,14 @@ fun duration(ms: Long): String {
 
 fun title(ctx: Context, kind: Kind, name: String?, number: String?, app: String?): String = when {
     !name.isNullOrBlank() -> name
-    !number.isNullOrBlank() -> number
+    !number.isNullOrBlank() -> plainNumber(number)
     kind == Kind.MIC -> ctx.getString(R.string.voice_note)
     kind == Kind.VOIP && app != null -> VoipApps.label(ctx, app) ?: app
     else -> ctx.getString(R.string.unknown_caller)
 }
+
+/** Keeps the plus sign in front where text runs from right to left. */
+fun plainNumber(n: String): String = BidiFormatter.getInstance().unicodeWrap(n, TextDirectionHeuristics.LTR)
 
 fun size(ctx: Context, bytes: Long): String = Formatter.formatShortFileSize(ctx, bytes)
 fun time(at: Long): String = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(at))

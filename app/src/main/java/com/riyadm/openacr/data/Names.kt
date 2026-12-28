@@ -7,8 +7,11 @@ import java.util.Locale
 /** Phone numbers and file names. */
 object Names {
     /** The last nine digits identify a number well enough, whichever way it was dialled. */
+    /** The digits in [s], in whatever script they were typed, as 0 to 9. */
+    fun digits(s: String) = buildString { for (c in s) if (c.isDigit()) append(Character.digit(c, 10)) }
+
     fun key(number: String?): String? {
-        val d = number?.filter(Char::isDigit) ?: return null
+        val d = digits(number ?: return null)
         return if (d.isEmpty()) null else d.takeLast(9)
     }
 

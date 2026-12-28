@@ -26,6 +26,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
@@ -72,7 +73,8 @@ class Backups(private val ctx: Context) {
         return if (file.startsWith(stamp.take(10))) file else "$stamp $file"
     }
 
-    private class Report(val copied: List<Long>, val error: String?)
+    /** [again] is false when all that went wrong were single files that would fail next time too. */
+    private class Report(val error: String?, val again: Boolean = false)
 
     /** @return false when some target failed and should be tried again */
     suspend fun run(onStep: suspend (Progress) -> Unit): Boolean = one.withLock {
@@ -86,20 +88,24 @@ class Backups(private val ctx: Context) {
                     // Never falls back to plain files: after moving to a new phone the switch is on, but the passphrase is gone.
                     ?: run { targets.forEach { dao.ran(it.id, System.currentTimeMillis(), ctx.getString(R.string.need_passphrase_backup)) }; return@withContext true }
                 for (t in targets) {
-                    val r = copy(t, pass, onStep)
-                    copied += r.copied
-                    if (r.error != null) { ok = false; Graph.log.add("backup", "${t.title}: ${r.error}") }
+                    val r = copy(t, pass, copied, onStep)
+                    if (r.again) ok = false
+                    if (r.error != null) { Graph.log.add("backup", "${t.title}: ${r.error}") }
                     dao.ran(t.id, System.currentTimeMillis(), r.error)
                 }
-            } finally { progress.value = null }
-            if (Graph.prefs.backupDeleteLocal.value) dropLocal(targets, copied)
+            } finally {
+                progress.value = null
+                // Also when the Wi-Fi went away half way.
+                if (Graph.prefs.backupDeleteLocal.value && copied.isNotEmpty()) withContext(NonCancellable) { dropLocal(targets, copied) }
+            }
             ok
         }
     }
 
-    private suspend fun copy(t: Target, pass: String?, onStep: suspend (Progress) -> Unit): Report {
+    private suspend fun copy(t: Target, pass: String?, copied: MutableSet<Long>, onStep: suspend (Progress) -> Unit): Report {
         val dao = Graph.db.misc()
-        val copied = ArrayList<Long>()
+        var done = 0
+        val total = dao.pendingCount(t.id, t.starredOnly)
         var trouble: String? = null
         var failed = 0
         try {
@@ -111,14 +117,14 @@ class Backups(private val ctx: Context) {
                     for (r in batch) {
                         coroutineContext.ensureActive()
                         at = r.startedAt; id = r.id
-                        Progress(t.title, copied.size, copied.size + batch.size).let { progress.value = it; onStep(it) }
+                        Progress(t.title, done + failed, maxOf(total, done + failed + 1)).let { progress.value = it; onStep(it) }
                         // A missing or refused file must not hold up all the others.
-                        try { dao.save(Upload(r.id, t.id, send(p, r, t, pass), System.currentTimeMillis())); copied += r.id } catch (e: FileProblem) { trouble = e.message; failed++ }
+                        try { dao.save(Upload(r.id, t.id, send(p, r, t, pass), System.currentTimeMillis())); copied += r.id; done++ } catch (e: FileProblem) { trouble = e.message; failed++ }
                     }
                 }
             }
-        } catch (e: CancellationException) { throw e } catch (e: Exception) { coroutineContext.ensureActive(); return Report(copied, e.message ?: e.javaClass.simpleName) }
-        return Report(copied, trouble?.let { if (failed > 1) "$it (+${failed - 1})" else it })
+        } catch (e: CancellationException) { throw e } catch (e: Exception) { coroutineContext.ensureActive(); return Report(e.message ?: e.javaClass.simpleName, true) }
+        return Report(trouble?.let { if (failed > 1) "$it (+${failed - 1})" else it })
     }
 
     private fun send(p: Provider, r: Recording, t: Target, pass: String?): String {
@@ -146,7 +152,8 @@ class Backups(private val ctx: Context) {
     private suspend fun dropLocal(targets: List<Target>, copied: Set<Long>) {
         // A mail that was accepted can still bounce, so a mailbox does not count as a safe copy.
         val need = targets.filter { !it.starredOnly && it.type != Type.EMAIL.id }.map { it.id }.ifEmpty { return }
-        val gone = copied.filter { id -> need.all { t -> Graph.db.misc().isCopied(id, t) } }
+        // What was brought back from a backup is wanted on the phone.
+        val gone = copied.filter { id -> need.all { t -> Graph.db.misc().isCopied(id, t) } && !Graph.db.misc().isRestored(id) }
         Graph.library.trash(gone)
     }
 
@@ -160,6 +167,7 @@ class Backups(private val ctx: Context) {
             var n = 0
             var failed = 0
             var trouble = ""
+            val since = Graph.db.recordings().newestId()
             stoppable(open(t)) { p ->
                 val list = p.list().filter { r -> val plain = r.name.removeSuffix(".enc"); r.id !in have && plain !in names && plain.substringAfterLast('.').lowercase() in SOUND }
                 if (pass == null && list.isNotEmpty() && list.all { it.name.endsWith(".enc") }) throw IOException(ctx.getString(R.string.need_passphrase))
@@ -170,6 +178,7 @@ class Backups(private val ctx: Context) {
                     try { bring(p, r, t, pass); n++ } catch (e: CancellationException) { throw e } catch (e: Exception) { coroutineContext.ensureActive(); failed++; trouble = "${r.name}: ${e.message}" }
                 }
             }
+            if (n > 0) knownElsewhere(t, since)
             if (failed > 0) Graph.log.add("backup", "${t.title}: $failed files could not be restored. $trouble")
             if (n == 0 && failed > 0) throw IOException(trouble)
             n
@@ -187,11 +196,28 @@ class Backups(private val ctx: Context) {
             val ext = name.substringAfterLast('.')
             val s = Graph.library.store.save(if (enc) plain else raw, name.substringBeforeLast('.'), ext, MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.lowercase()) ?: "audio/$ext")
             val id = Graph.db.recordings().insert(Graph.library.describe(s))
-            if (id > 0) Graph.db.misc().save(Upload(id, t.id, r.id, System.currentTimeMillis()))
+            if (id > 0) Graph.db.misc().save(Upload(id, t.id, r.id, RESTORED))
         } finally { raw.delete(); plain.delete() }
     }
 
-    private companion object { val SOUND = setOf("m4a", "ogg", "amr", "wav", "flac", "mp3", "mp4", "3gp", "aac", "opus") }
+    /** Restored recordings are usually at the other backups too. Without this they would be copied there a second time. */
+    private suspend fun knownElsewhere(from: Target, since: Long) {
+        val back = ArrayList<Pair<Long, String>>()
+        Graph.db.query("SELECT id, fileName, startedAt FROM recordings WHERE id > $since", null).use { while (it.moveToNext()) back += it.getLong(0) to remoteName(it.getString(1), it.getLong(2)) }
+        for (t in Graph.db.misc().activeTargets()) if (t.id != from.id && t.type != Type.EMAIL.id) runCatching {
+            val there = stoppable(open(t)) { p -> p.list().associate { it.name.removeSuffix(".enc") to it.id } }
+            for ((id, name) in back) there[name]?.let { Graph.db.misc().save(Upload(id, t.id, it, RESTORED)) }
+        }.onFailure { coroutineContext.ensureActive(); android.util.Log.w("OpenACR", "list ${t.title}", it) }
+    }
+
+    /** Changes the address or the sign-in. Another server or account has none of the copies yet. */
+    suspend fun change(t: Target, config: JSONObject) {
+        val old = config(t)
+        if (listOf("url", "host", "port", "user", "path", "to", "account").any { old.optString(it) != config.optString(it) }) Graph.db.misc().forgetUploads(t.id)
+        save(t.copy(lastError = null), config)
+    }
+
+    private companion object { /** Stands where the time of the upload would be. */ const val RESTORED = 0L; val SOUND = setOf("m4a", "ogg", "amr", "wav", "flac", "mp3", "mp4", "3gp", "aac", "opus") }
 }
 
 class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {

@@ -89,6 +89,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -143,7 +144,7 @@ fun DetailScreen(id: Long, back: (() -> Unit)?, go: (String) -> Unit, gone: () -
     // Lives on when this screen is closed, so nothing that was asked for gets lost.
     val scope = LocalMainScope.current
     val actions = rememberRowActions()
-    var sheet by remember { mutableStateOf<String?>(null) }
+    var sheet by rememberSaveable { mutableStateOf<String?>(null) }
     var menu by remember { mutableStateOf(false) }
     var editMark by remember { mutableStateOf<Mark?>(null) }
     val r = rec
@@ -179,7 +180,8 @@ fun DetailScreen(id: Long, back: (() -> Unit)?, go: (String) -> Unit, gone: () -
                 }
             })
         },
-        snackbarHost = { SnackbarHost(LocalSnack.current) }, containerColor = MaterialTheme.colorScheme.background,
+        // Next to the list there is one already.
+        snackbarHost = { if (back != null) SnackbarHost(LocalSnack.current) }, containerColor = MaterialTheme.colorScheme.background,
     ) { pad ->
         if (r == null) return@Scaffold
         Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)), Alignment.TopCenter) {

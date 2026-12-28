@@ -29,7 +29,8 @@ class HomeWidget : AppWidgetProvider() {
     companion object {
         private const val TOGGLE = "com.riyadm.openacr.WIDGET_AUTO"
 
-        fun toggleAuto() { Graph.prefs.autoRecord.value = if (Graph.prefs.autoRecord.value == "off") "all" else "off" }
+        /** Off, and back to what it was before. */
+        fun toggleAuto() = Graph.prefs.run { if (autoRecord.value == "off") autoRecord.value = autoBefore.value else { autoBefore.value = autoRecord.value; autoRecord.value = "off" } }
 
         fun refresh(ctx: Context) {
             val m = AppWidgetManager.getInstance(ctx) ?: return

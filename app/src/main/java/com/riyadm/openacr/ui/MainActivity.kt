@@ -144,6 +144,7 @@ object Lock {
         val allowed = maxOf(Graph.prefs.lockAfter.value * 1000L, if (ownWay > 0) 180_000L else 0L)
         if (open.value && leftAt > 0 && away > allowed) open.value = false
         ownWay = 0
+        leftAt = 0
     }
     fun onStop() { leftAt = SystemClock.elapsedRealtime(); if (leftAt - ownWay > 5000) ownWay = 0 }
 }

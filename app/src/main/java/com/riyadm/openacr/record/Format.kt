@@ -18,6 +18,8 @@ enum class Format(
     FLAC("flac", "flac", MediaFormat.MIMETYPE_AUDIO_FLAC, "audio/flac", 16000, 0, true),
     WAV("wav", "wav", "audio/raw", "audio/x-wav", 16000, 0, true);
 
+    /** Whether two pieces, encoded one after the other, make a valid file together. FLAC numbers its frames. */
+    val joins get() = this != FLAC
     val lossless get() = this == FLAC || this == WAV
 
     companion object {

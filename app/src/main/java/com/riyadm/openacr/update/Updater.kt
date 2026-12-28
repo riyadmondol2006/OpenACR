@@ -99,6 +99,9 @@ class Updater(private val ctx: Context) {
         }
     }
 
+    /** Puts away an update the user does not want. A search by hand still finds it. */
+    fun dismiss() { Graph.prefs.updateFound.value = ""; _state.value = State.Idle; Notifications.cancel(ctx, Notifications.ID_UPDATE) }
+
     /** Downloads the release, checks it, and hands it to Android's installer. */
     suspend fun install(r: Release) = withContext(Dispatchers.IO) {
         val file = File(ctx.cacheDir, "update.apk")
@@ -181,7 +184,7 @@ class InstallReceiver : BroadcastReceiver() {
                 Graph.updater.asked()
             }
             PackageInstaller.STATUS_SUCCESS -> { Graph.prefs.updateFound.value = ""; Notifications.cancel(context, Notifications.ID_UPDATE) }
-            else -> Graph.updater.failed(if (s == PackageInstaller.STATUS_FAILURE_ABORTED) context.getString(R.string.update_cancelled) else intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "Error $s")
+            else -> { Notifications.cancel(context, Notifications.ID_UPDATE); Graph.updater.failed(if (s == PackageInstaller.STATUS_FAILURE_ABORTED) context.getString(R.string.update_cancelled) else intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "Error $s") }
         }
     }
 }

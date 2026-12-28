@@ -76,8 +76,39 @@ class LadderTest {
     }
 
     @Test fun holdDoesNotCostTheMethod() {
-        val s = Sim(phone()) { r, t -> if (t in 30..120 && r != LINE_AND_MIC && !(!r.hearsThem)) zero to zero else voice to voice }.run(200)
+        val s = Sim(phone()) { r, t -> if (t in 30..100 && r != LINE_AND_MIC && !(!r.hearsThem)) zero to zero else voice to voice }.run(200)
         assertEquals(setOf(LINE_SPLIT), s.path.toSet())
+    }
+
+    @Test fun lineThatDiesForOneSideIsNoticed() {
+        // After a minute the sound moves to a headset, and from then on only the microphone method hears the other person.
+        val s = Sim(phone()) { r, t -> voice to (if (r.hearsThem && (t < 60 || r == LINE_AND_MIC)) voice else zero) }.run(600)
+        assertEquals(LINE_AND_MIC, s.l.current)
+        assertTrue("heard ${s.heard}", s.heard >= 500)
+    }
+
+    @Test fun oldPhoneWithADeafLineRecordsTheMicrophone() {
+        val s = Sim(Ladder(listOf(Rung.VOICE_CALL, VOICE_RECOGNITION, VOICE_COMMUNICATION), true)) { r, _ -> if (r == Rung.VOICE_CALL) zero to zero else voice to voice }.run(600)
+        assertTrue("microphone for ${s.l.scores[VOICE_RECOGNITION]?.ms}", s.l.scores[VOICE_RECOGNITION]!!.ms > 560_000)
+        assertEquals(false, Ladder.verdicts(s.l.scores, true)[Rung.VOICE_CALL])
+        val o = Ladder.order(true, true, true, false, 28)
+        assertEquals("known to be deaf, so it waits", VOICE_RECOGNITION, Ladder.learned(o, emptyMap(), mapOf("call" to 2))[0])
+        assertTrue(Rung.VOICE_CALL in Ladder.learned(o, emptyMap(), mapOf("call" to 2)))
+        assertFalse(Rung.VOICE_CALL in Ladder.learned(o, emptyMap(), mapOf("call" to 9)))
+    }
+
+    @Test fun deafLineWhoseMicrophoneMethodFailsStillRecordsYou() {
+        val l = phone()
+        val s = Sim(l) { r, _ -> (if (r == SHELL_MIC) voice else zero) to (if (r == SHELL_MIC) voice else zero) }
+        repeat(6000) { if (l.current == LINE_AND_MIC) l.failed("refused") else s.run(1) }
+        assertTrue("microphone for ${l.scores[SHELL_MIC]?.ms}", (l.scores[SHELL_MIC]?.ms ?: 0) > 5_000_000)
+    }
+
+    @Test fun lineRefusedBetweenCallsIsTriedDuringOne() {
+        val o = Ladder.learned(Ladder.order(true, false, true, true, 35), emptyMap(), emptyMap())
+        assertEquals(SHELL_MIC, o[0])
+        val s = Sim(Ladder(o, true)) { r, _ -> voice to (if (r == LINE_SPLIT || !r.hearsThem) voice else zero) }.run(120)
+        assertEquals(LINE_SPLIT, s.l.current)
     }
 
     @Test fun deadOwnSideMovesToTheMicrophone() {

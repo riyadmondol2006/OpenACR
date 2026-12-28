@@ -1,6 +1,7 @@
 package com.riyadm.openacr.ui
 
 import com.riyadm.openacr.R
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import android.content.Context
 import android.content.Intent
@@ -24,6 +25,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -183,6 +186,7 @@ fun LibraryScreen(open: (Long) -> Unit, go: (String) -> Unit, picked: Long, mode
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets.safeDrawing,
         snackbarHost = { SnackbarHost(LocalSnack.current) },
+        bottomBar = { MiniPlayer(open) },
         floatingActionButton = {
             if (selected.isEmpty()) FloatingActionButton({ if (live == null) Graph.director.dictate() else Graph.director.toggle() }, containerColor = if (live == null) MaterialTheme.colorScheme.primary else voices.record, contentColor = if (live == null) MaterialTheme.colorScheme.onPrimary else Color.White) {
                 Icon(if (live == null) Icons.Rounded.Mic else Icons.Rounded.Stop, if (live == null) stringResource(R.string.t_record_a_voice_note) else stringResource(R.string.t_stop_recording))
@@ -212,7 +216,6 @@ fun LibraryScreen(open: (Long) -> Unit, go: (String) -> Unit, picked: Long, mode
                     else Empty(Icons.Rounded.GraphicEq, stringResource(R.string.t_no_recordings_yet), stringResource(R.string.t_make_or_take_a_call_and))
                 }
             }
-            MiniPlayer(open)
         }
     }
 }
@@ -414,7 +417,7 @@ private fun MiniPlayer(open: (Long) -> Unit) {
         val ctx = LocalContext.current
         val r by produceState<com.riyadm.openacr.data.Recording?>(null, s.id) { value = Graph.db.recordings().get(s.id) }
         Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-            Column {
+            Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))) {
                 LinearProgressIndicator({ if (s.duration > 0) (s.position.toFloat() / s.duration).coerceIn(0f, 1f) else 0f }, Modifier.fillMaxWidth().height(2.dp), color = voices.them, trackColor = Color.Transparent, drawStopIndicator = {})
                 Row(Modifier.fillMaxWidth().clickable { open(s.id) }.padding(16.dp, 4.dp, 4.dp, 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -455,7 +458,7 @@ fun TrashScreen(back: () -> Unit, open: (Long) -> Unit) {
         items(rows.itemCount, key = rows.itemKey { it.id }) { i -> rows[i]?.let { r -> Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) { RecordingItem(r, false, false, { one = r }, { one = r }, null) } } }
         if (usage?.count == 0) item { Empty(Icons.Rounded.CheckCircle, stringResource(R.string.t_the_trash_is_empty), stringResource(R.string.t_deleted_recordings_are_kept_here_for)) }
     }
-    if (empty) Ask(stringResource(R.string.t_delete_everything_in_the_trash), stringResource(R.string.t_x_recordings_x_this_cannot_be, usage?.count ?: 0, size(ctx, usage?.bytes ?: 0)), stringResource(R.string.t_delete), { empty = false }, danger = true) { empty = false; erase { Graph.db.recordings().ids(Filter(trash = true).ids()) } }
+    if (empty) Ask(stringResource(R.string.t_delete_everything_in_the_trash), pluralStringResource(R.plurals.x_recordings_x_this_cannot_be, usage?.count ?: 0, usage?.count ?: 0, size(ctx, usage?.bytes ?: 0)), stringResource(R.string.t_delete), { empty = false }, danger = true) { empty = false; erase { Graph.db.recordings().ids(Filter(trash = true).ids()) } }
     one?.let { r -> Ask(title(ctx, r.kind, r.name, r.number, r.appPackage), dateTime(r.startedAt) + " · " + duration(r.durationMs), stringResource(R.string.t_restore), { one = null }, extra = {
         androidx.compose.material3.TextButton({ one = null; erase { listOf(r.id) } }) { Text(stringResource(R.string.t_delete_for_good), color = MaterialTheme.colorScheme.error) }
     }) { one = null; scope.launch { Graph.library.restore(listOf(r.id)) } } }

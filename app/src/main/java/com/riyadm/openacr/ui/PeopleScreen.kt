@@ -80,7 +80,7 @@ import kotlinx.coroutines.launch
 /** Keeps the lists while other screens are open on top, so coming back finds the same place. */
 class PeopleModel : ViewModel() {
     val query = MutableStateFlow("")
-    val people = query.debounce { if (it.isEmpty()) 0L else 150L }.flatMapLatest { q -> Pager(PagingConfig(50, enablePlaceholders = false)) { Graph.db.recordings().people(q.trim()) }.flow }.cachedIn(viewModelScope)
+    val people = query.debounce { if (it.isEmpty()) 0L else 150L }.flatMapLatest { q -> Pager(PagingConfig(50, enablePlaceholders = false)) { Graph.db.recordings().people(q.trim().lowercase()) }.flow }.cachedIn(viewModelScope)
 }
 
 class PersonModel : ViewModel() {

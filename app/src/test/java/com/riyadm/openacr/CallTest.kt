@@ -8,6 +8,7 @@ import com.riyadm.openacr.detect.CallBrain.Phone
 import com.riyadm.openacr.detect.CallBrain.Via
 import com.riyadm.openacr.detect.CallInfo
 import com.riyadm.openacr.detect.Policy
+import com.riyadm.openacr.record.sameCall
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.currentTime
@@ -25,6 +26,8 @@ class CallTest {
         var own: Boolean? = true
         var micBusy = false
         var declined = false
+        var selfMode = false
+        override fun ownMode() = selfMode
         override fun callStarted(info: CallInfo) { last = info; log += "start ${info.kind} ${info.direction} ${info.number ?: info.name ?: info.appPackage}" }
         override fun callChanged(info: CallInfo) { last = info; log += "change" }
         override fun callEnded(info: CallInfo) { log += "end" }
@@ -71,6 +74,44 @@ class CallTest {
         r.mode = 0; b.onAudioMode(0, null, Via.SYSTEM); advanceTimeBy(700)
         r.mode = 3; b.onAudioMode(3, null, Via.SYSTEM); advanceTimeBy(5000)
         assertEquals(1, r.starts()); assertEquals(0, r.ends())
+    }
+
+    @Test fun appCallGoesOnWhileThePhoneRings() = play { b, r ->
+        r.mode = 3; b.onAudioMode(3, "com.whatsapp", Via.DAEMON); advanceTimeBy(400)
+        r.mode = 1; b.onAudioMode(1, null, Via.DAEMON); b.onPhone(Phone.RINGING, "111"); advanceTimeBy(25_000); assertEquals(0, r.ends())
+        b.onPhone(Phone.IDLE, null); r.mode = 3; b.onAudioMode(3, "com.whatsapp", Via.DAEMON); advanceTimeBy(9000)
+        assertEquals(1, r.starts()); assertEquals(0, r.ends())
+        r.mode = 0; b.onAudioMode(0, null, Via.DAEMON); advanceTimeBy(2000); assertEquals(1, r.ends())
+    }
+
+    @Test fun appCallTakenForAPhoneCallIsPutRight() = play { b, r ->
+        r.own = false; r.phone = Phone.OFFHOOK
+        b.onPhone(Phone.OFFHOOK, null); advanceTimeBy(5000); assertEquals(Kind.PHONE, r.last!!.kind)
+        r.mode = 3; b.onAudioMode(3, "com.whatsapp", Via.DAEMON); advanceTimeBy(1000)
+        assertEquals(Kind.VOIP, r.last!!.kind); assertEquals("com.whatsapp", r.last!!.appPackage); assertEquals(1, r.ends())
+    }
+
+    @Test fun ownChangeOfTheModeIsNoCall() = play { b, r ->
+        r.phone = Phone.OFFHOOK; r.mode = 2; b.onPhone(Phone.OFFHOOK, "1"); b.onAudioMode(2, null, Via.SYSTEM)
+        r.selfMode = true; r.mode = 3; b.onAudioMode(3, null, Via.SYSTEM); advanceTimeBy(5000)
+        r.phone = Phone.IDLE; b.onPhone(Phone.IDLE, null); advanceTimeBy(600)
+        r.selfMode = false; r.mode = 0; b.onAudioMode(0, null, Via.SYSTEM); advanceTimeBy(5000)
+        assertEquals(1, r.starts()); assertEquals(1, r.ends())
+    }
+
+    @Test fun realCallerReplacesAWrongGuess() = play { b, r ->
+        r.mode = 3; b.onAudioMode(3, "com.other.recorder", Via.DAEMON); advanceTimeBy(400)
+        b.onAudioMode(3, "com.whatsapp", Via.DAEMON); assertEquals("com.whatsapp", r.last!!.appPackage)
+        b.onAudioMode(3, "com.other.recorder", Via.DAEMON); assertEquals("com.whatsapp", r.last!!.appPackage)
+    }
+
+    @Test fun onlyPiecesOfOneCallAreJoined() {
+        val a = CallInfo(Kind.PHONE, 1, number = "+4917012345678", logAfter = 7)
+        assertEquals(true, a.sameCall(a.copy(startedAt = 9, number = null)))
+        assertEquals("another entry in the call log since", false, a.sameCall(a.copy(logAfter = 8)))
+        assertEquals(false, a.sameCall(a.copy(number = "+4917099999999")))
+        val v = CallInfo(Kind.VOIP, 1, appPackage = "com.whatsapp", name = "Ana")
+        assertEquals(true, v.sameCall(v.copy(name = null))); assertEquals(false, v.sameCall(v.copy(name = "Ben"))); assertEquals(false, v.sameCall(a))
     }
 
     @Test fun leavingTheCallScreenKeepsRecording() = play { b, r ->

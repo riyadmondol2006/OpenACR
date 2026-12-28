@@ -29,6 +29,7 @@ interface RecordingDao {
     @Query("SELECT * FROM recordings WHERE id = :id") suspend fun get(id: Long): Recording?
     @Query("SELECT * FROM recordings WHERE id = :id") fun watch(id: Long): Flow<Recording?>
     @Query("SELECT * FROM recordings WHERE id IN (:ids)") suspend fun getAll(ids: List<Long>): List<Recording>
+    @Query("SELECT COALESCE(MAX(id), 0) FROM recordings") suspend fun newestId(): Long
     @Query("SELECT uri FROM recordings") suspend fun uris(): List<String>
     @Query("SELECT EXISTS(SELECT 1 FROM recordings WHERE uri = :uri)") suspend fun hasUri(uri: String): Boolean
     @Query("UPDATE recordings SET starred = :on WHERE id IN (:ids)") suspend fun star(ids: List<Long>, on: Boolean)
@@ -53,7 +54,8 @@ interface RecordingDao {
     @Query("SELECT COUNT(*) FROM recordings WHERE startedAt BETWEEN :from AND :to AND kind = 'PHONE'") suspend fun countBetween(from: Long, to: Long): Int
 
     @Query("""SELECT numberKey, MAX(name) name, MAX(number) number, COUNT(*) calls, MAX(startedAt) lastAt, SUM(durationMs) totalMs, MAX(appPackage) appPackage
-        FROM recordings WHERE deletedAt = 0 AND kind <> 'MIC' AND (:q = '' OR name LIKE '%' || :q || '%' OR number LIKE '%' || :q || '%') GROUP BY COALESCE(numberKey, name, '') ORDER BY lastAt DESC""")
+        FROM recordings WHERE deletedAt = 0 AND kind <> 'MIC' AND (:q = '' OR sortName LIKE '%' || :q || '%' OR number LIKE '%' || :q || '%') GROUP BY COALESCE(numberKey, name, '') ORDER BY lastAt DESC""")
+    /** @param q in small letters */
     fun people(q: String): PagingSource<Int, Person>
 
     @Query("SELECT id, lat, lon, name, number, address, startedAt, durationMs FROM recordings WHERE deletedAt = 0 AND lat IS NOT NULL ORDER BY startedAt DESC LIMIT 5000") fun places(): Flow<List<Place>>
@@ -102,8 +104,11 @@ interface MiscDao {
     @Query("SELECT r.* FROM recordings r WHERE r.deletedAt = 0 AND (:starredOnly = 0 OR r.starred = 1) AND (r.startedAt > :at OR r.startedAt = :at AND r.id > :id) AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.recordingId = r.id AND u.targetId = :target) ORDER BY r.startedAt, r.id LIMIT 50")
     suspend fun pending(target: Long, starredOnly: Boolean, at: Long, id: Long): List<Recording>
     @Query("SELECT EXISTS(SELECT 1 FROM uploads WHERE recordingId = :id AND targetId = :target)") suspend fun isCopied(id: Long, target: Long): Boolean
+    @Query("SELECT EXISTS(SELECT 1 FROM uploads WHERE recordingId = :id AND at = 0)") suspend fun isRestored(id: Long): Boolean
     @Query("SELECT remote FROM uploads u JOIN recordings r ON r.id = u.recordingId WHERE u.targetId = :target") suspend fun remotes(target: Long): List<String>
-    @Query("SELECT DISTINCT recordingId FROM uploads") suspend fun copied(): List<Long>
+    @Query("SELECT DISTINCT recordingId FROM uploads WHERE targetId IN (SELECT id FROM targets WHERE type <> 'email')") suspend fun copied(): List<Long>
+    @Query("SELECT COUNT(*) FROM recordings r WHERE r.deletedAt = 0 AND (:starredOnly = 0 OR r.starred = 1) AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.recordingId = r.id AND u.targetId = :target)") suspend fun pendingCount(target: Long, starredOnly: Boolean): Int
+    @Query("DELETE FROM uploads WHERE targetId = :target") suspend fun forgetUploads(target: Long)
 }
 
 @Database(entities = [Recording::class, Outline::class, Mark::class, Line::class, LineFts::class, Rule::class, Tuning::class, Event::class, Target::class, Upload::class], version = 1)
@@ -144,7 +149,7 @@ data class Filter(
             val forms = listOf(t, low, low.replaceFirstChar(Char::uppercase)).distinct()
             w.append(" AND (sortName LIKE ? ESCAPE '\\' OR number LIKE ? ESCAPE '\\'"); args += like(low); args += like(t)
             for (f in forms) for (c in listOf("note", "address")) { w.append(" OR $c LIKE ? ESCAPE '\\'"); args += like(f) }
-            val digits = t.filter(Char::isDigit)
+            val digits = Names.digits(t)
             if (digits.length >= 3 && digits.length == t.count { !it.isWhitespace() && it !in "+-()" }) { w.append(" OR numberKey LIKE ?"); args += "%${digits.takeLast(9)}%" }
             // Scripts written without spaces have no words the index could find.
             if (UNSPACED.containsMatchIn(t)) { w.append(" OR id IN (SELECT recordingId FROM lines WHERE text LIKE ? ESCAPE '\\')"); args += like(t) }

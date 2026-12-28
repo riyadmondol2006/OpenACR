@@ -17,7 +17,7 @@ class Ladder(private val candidates: List<Rung>, private val phone: Boolean) {
     private val hearing = candidates.filter { it.hearsThem }
     private val broken = HashMap<Rung, Int>()
     /** Where to wait when nobody was heard anywhere: the microphone works there, and the other side may still come. */
-    private val home = listOf(Rung.LINE_AND_MIC, Rung.APP_AND_MIC).firstOrNull { it in candidates } ?: hearing.firstOrNull() ?: candidates.first()
+    private val home = listOf(Rung.LINE_AND_MIC, Rung.APP_AND_MIC).firstOrNull { it in candidates } ?: candidates.firstOrNull { !it.hearsThem } ?: candidates.first()
 
     var current: Rung = candidates.first()
         private set
@@ -37,6 +37,7 @@ class Ladder(private val candidates: List<Rung>, private val phone: Boolean) {
     private var heardThemHere = false
     private var heardMeHere = false
     private var sinceReopen = 0L
+    private var reopened = false
 
     private fun score(r: Rung = current) = scores.getOrPut(r) { Score() }
     private fun usable(r: Rung) = (broken[r] ?: 0) < 2
@@ -51,7 +52,7 @@ class Ladder(private val candidates: List<Rung>, private val phone: Boolean) {
         if (themMeter.add(them, ms)) s.themSpeech += ms
         // Some drivers leave a bit or two of noise on a line that is not connected.
         if (me.peak <= NOTHING) zeroMe += ms else { zeroMe = 0; s.heardMe = true; heardMeHere = true }
-        if (them.peak <= NOTHING) { zeroThem += ms; s.deafMs += ms } else { zeroThem = 0; s.heardThem = true; heardThemHere = true }
+        if (them.peak <= NOTHING) { zeroThem += ms; s.deafMs += ms } else { zeroThem = 0; s.heardThem = true; heardThemHere = true; reopened = false }
         silentMs = if (silenced) silentMs + ms else 0
         val both = zeroMe >= 4000 && zeroThem >= 4000
 
@@ -61,9 +62,14 @@ class Ladder(private val candidates: List<Rung>, private val phone: Boolean) {
             return if (hearing.any(::usable) && here >= restMs) probeAgain() else null
         }
         if (heardThemHere) {
-            if (current == Rung.LINE_SPLIT && !heardMeHere && zeroMe >= 6000 && !micMuted && Rung.LINE_AND_MIC in candidates && usable(Rung.LINE_AND_MIC) && Rung.LINE_AND_MIC !in tried) return go(Rung.LINE_AND_MIC)
-            // Heard before, silent for long: most likely on hold. Opening the same method again costs nothing.
-            return if (zeroMe >= 25_000 && zeroThem >= 25_000 && !micMuted && sinceReopen >= 60_000) { sinceReopen = 0; zeroMe = 0; zeroThem = 0; current } else null
+            if (current != Rung.LINE_AND_MIC && !heardMeHere && zeroMe >= 6000 && !micMuted && Rung.LINE_AND_MIC in candidates && usable(Rung.LINE_AND_MIC) && Rung.LINE_AND_MIC !in tried) return go(Rung.LINE_AND_MIC)
+            // Heard before, silent for long: on hold, muted, or a line that died when the sound moved to a headset.
+            // Opening the same method again costs nothing. If that does not help, the others are worth a look.
+            if (zeroThem < 25_000 || sinceReopen < 60_000) return null
+            sinceReopen = 0
+            if (!reopened) { reopened = true; return current }
+            reopened = false
+            return probeAgain()
         }
         if (resting) return if (here >= restMs) probeAgain() else null
         // During a second look nothing is expected at once, so four seconds of nothing are enough.
@@ -95,7 +101,7 @@ class Ladder(private val candidates: List<Rung>, private val phone: Boolean) {
 
     private fun rest(): Rung? {
         val best = scores.entries.filter { it.value.heardThem && usable(it.key) && it.key.hearsThem }.maxByOrNull { it.value.themSpeech * 2 + it.value.meSpeech + 1 }?.key
-        val to = best ?: home.takeIf(::usable) ?: hearing.firstOrNull(::usable) ?: candidates.firstOrNull { !it.hearsThem && usable(it) } ?: run { broken.clear(); candidates.first() }
+        val to = best ?: home.takeIf(::usable) ?: candidates.firstOrNull { !it.hearsThem && usable(it) } ?: hearing.firstOrNull(::usable) ?: run { broken.clear(); candidates.first() }
         val same = to == current && !resting
         resting = to.hearsThem
         clear()
@@ -107,12 +113,12 @@ class Ladder(private val candidates: List<Rung>, private val phone: Boolean) {
 
     private fun probeAgain(): Rung? {
         round++
-        restMs = (restMs * 2).coerceAtMost(120_000)
+        restMs = (restMs * 2).coerceAtMost(if (home.hearsThem) 120_000 else 300_000)
         resting = false
         tried.clear()
-        if (home.hearsThem) tried += home
-        val first = hearing.firstOrNull { it !in tried && usable(it) } ?: home
-        return go(first)
+        // Where it is now has had its chance.
+        if (current.hearsThem) tried += current
+        return go(hearing.firstOrNull { it !in tried && usable(it) } ?: home)
     }
 
     private fun go(r: Rung): Rung { tried += r; current = r; resting = false; clear(); return r }
@@ -126,9 +132,9 @@ class Ladder(private val candidates: List<Rung>, private val phone: Boolean) {
         /** Methods in the order they are worth trying on this phone. */
         fun order(phone: Boolean, line: Boolean, app: Boolean, daemon: Boolean, sdk: Int): List<Rung> = buildList {
             if (daemon) {
-                if (phone && line) { add(Rung.LINE_SPLIT); add(Rung.LINE_AND_MIC); add(Rung.LINE_STEREO); add(Rung.LINE_MIX) }
-                if (!phone && app) { add(Rung.APP_AND_MIC); add(Rung.APP_WIDE_AND_MIC) }
-                add(Rung.SHELL_MIC)
+                val hearing = if (phone) listOf(Rung.LINE_SPLIT, Rung.LINE_AND_MIC, Rung.LINE_STEREO, Rung.LINE_MIX) else listOf(Rung.APP_AND_MIC, Rung.APP_WIDE_AND_MIC)
+                // A test between calls that failed is no proof: some phones only open the line during one.
+                if (if (phone) line else app) { addAll(hearing); add(Rung.SHELL_MIC) } else { add(Rung.SHELL_MIC); addAll(hearing) }
             }
             if (phone && sdk < 29) add(Rung.VOICE_CALL)
             add(Rung.VOICE_RECOGNITION)
@@ -139,8 +145,12 @@ class Ladder(private val candidates: List<Rung>, private val phone: Boolean) {
 
         /** Puts methods that proved themselves first. One that only has the microphone never overtakes one that hears both sides. */
         fun learned(order: List<Rung>, good: Map<String, Int>, bad: Map<String, Int>): List<Rung> {
+            val mic = order.indexOfFirst { !it.hearsThem }
+            // Doubtful methods wait behind the microphone, and are looked at once it runs. Hopeless ones are left out.
+            fun late(r: Rung) = (good[r.id] ?: 0) == 0 && (mic in 0 until order.indexOf(r) || !r.shell && (bad[r.id] ?: 0) >= 2)
+            fun hopeless(r: Rung) = (bad[r.id] ?: 0) >= 5
             fun rank(r: Rung): Double { val g = good[r.id] ?: 0; val b = bad[r.id] ?: 0; return if (g == 0 && b == 0) 0.5 else (g + 1.0) / (g + 2.0 * b + 2.0) }
-            return order.filter { it.hearsThem }.sortedByDescending(::rank) + order.filter { !it.hearsThem }.sortedByDescending { if (it.shell) 2.0 else rank(it) }
+            return order.filter { it.hearsThem && !late(it) }.sortedByDescending(::rank) + order.filter { !it.hearsThem }.sortedByDescending { if (it.shell) 2.0 else rank(it) } + order.filter { it.hearsThem && late(it) && !hopeless(it) }
         }
 
         /** What a finished call says about the methods it used: true for good, false for bad, nothing when it proves nothing. */
@@ -153,6 +163,8 @@ class Ladder(private val candidates: List<Rung>, private val phone: Boolean) {
                     r == winner -> put(r, true)
                     // Silence counts against a method only if another one heard the person, and the call was not just ringing.
                     winner != null && r.hearsThem && !s.heardThem && s.deafMs >= 4000 && !mayHaveRung -> put(r, false)
+                    // The app's own line carries both voices. Not even hearing the one that the microphone hears is proof enough.
+                    r.hearsThem && !r.shell && !s.heardThem && s.deafMs >= 8000 && scores.any { !it.key.hearsThem && it.value.meSpeech >= 1500 } -> put(r, false)
                     !r.hearsThem && scores.keys.none { it.hearsThem } && s.meSpeech >= 1500 -> put(r, true)
                 }
             }

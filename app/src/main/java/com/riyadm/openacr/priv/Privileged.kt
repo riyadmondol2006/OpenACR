@@ -114,6 +114,7 @@ object Privileged {
     private fun Bundle.abilities() = Abilities(getInt("uid"), getBoolean("uplink"), getBoolean("downlink"), getBoolean("call"), getBoolean("mic"), getBoolean("app"))
 
     private var bornAt = 0L
+    private var diedYoung = 0
 
     private fun onDied(d: IRecorderDaemon) {
         if (daemon?.asBinder() !== d.asBinder()) return
@@ -122,8 +123,10 @@ object Privileged {
         if (method == null) return
         Graph.log.add("engine", "The recording engine stopped. Starting it again.")
         // One that dies young would only die again, so the next tries come from a schedule with growing pauses.
-        if (SystemClock.elapsedRealtime() - bornAt > 60_000 || Graph.recorder.active) reconnect()
-        Graph.keeper.restartEngine()
+        val lived = SystemClock.elapsedRealtime() - bornAt
+        if (lived > 60_000) diedYoung = 0
+        if (lived > 60_000 || Graph.recorder.active) reconnect() else diedYoung++
+        Graph.keeper.restartEngine(if (diedYoung == 0) 0 else (15L shl diedYoung.coerceAtMost(8)))
     }
 
     fun reconnect() { val m = method ?: return; Graph.scope.launch { connect(m) } }

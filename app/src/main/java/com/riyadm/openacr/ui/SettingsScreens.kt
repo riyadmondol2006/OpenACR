@@ -47,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -300,20 +301,18 @@ fun StorageSettings(back: () -> Unit, go: (String) -> Unit) {
     val usage by remember { Graph.db.recordings().usage() }.collectAsStateWithLifecycle(null)
     var edit by remember { mutableStateOf(false) }
     var move by remember { mutableStateOf(false) }
-    val found = stringResource(R.string.t_x_recordings_added)
-    val moved = stringResource(R.string.t_x_recordings_moved)
+    val res = LocalResources.current
     val exported = stringResource(R.string.t_saved)
-    val imported = stringResource(R.string.t_settings_and_details_of_x_recordings)
     val keep = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
     val noPicker = stringResource(R.string.t_this_phone_has_no_app_for)
     fun say(m: String) { scope.launch { snack.showSnackbar(m) } }
     fun work(block: suspend ((Int, Int) -> Unit) -> String) = Graph.library.work(::say, block)
     fun safely(open: () -> Unit) { runCatching(open).onFailure { say(noPicker) } }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u -> if (u != null) { runCatching { ctx.contentResolver.takePersistableUriPermission(u, keep) }; p.folder.value = u.toString(); if ((usage?.count ?: 0) > 0) move = true } }
-    val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u -> if (u != null) { runCatching { ctx.contentResolver.takePersistableUriPermission(u, keep) }; work { found.format(Graph.library.importFolder(u, it)) } } }
+    val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u -> if (u != null) { runCatching { ctx.contentResolver.takePersistableUriPermission(u, keep) }; work { val n = Graph.library.importFolder(u, it); res.getQuantityString(R.plurals.x_recordings_added, n, n) } } }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/gzip")) { u -> if (u != null) work { Graph.library.exportData(u, it); exported } }
-    val load = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) work { imported.format(Graph.library.importData(u, it)) } }
-    val ask = rememberPermission { work { found.format(Graph.library.rescan(it)) } }
+    val load = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) work { val n = Graph.library.importData(u, it); res.getQuantityString(R.plurals.settings_and_details_of_x_recordings, n, n) } }
+    val ask = rememberPermission { work { val n = Graph.library.rescan(it); res.getQuantityString(R.plurals.x_recordings_added, n, n) } }
     Page(stringResource(R.string.t_storage), back) {
         job?.let { j -> item { Column { Text("${j.done} / ${j.total}", style = MaterialTheme.typography.labelLarge.mono); LinearProgressIndicator({ if (j.total > 0) j.done.toFloat() / j.total else 0f }, Modifier.fillMaxWidth()) } } }
         item { Group { Item(pluralStringResource(R.plurals.recordings, usage?.count ?: 0, usage?.count ?: 0), size(ctx, usage?.bytes ?: 0) + " · " + duration(usage?.durationMs ?: 0)); Divide(); Item(stringResource(R.string.t_trash), null, onClick = { go("trash") }) } }
@@ -345,7 +344,7 @@ fun StorageSettings(back: () -> Unit, go: (String) -> Unit) {
         }
     }
     if (edit) AskText(stringResource(R.string.t_file_names), template, stringResource(R.string.t_pattern), text = stringResource(R.string.t_you_can_use) + Names.tokens.joinToString(" ") { "{$it}" }, dismiss = { edit = false }) { p.nameTemplate.value = it.ifBlank { p.nameTemplate.default } }
-    if (move) Ask(stringResource(R.string.t_move_your_recordings_too), stringResource(R.string.t_all_x_recordings_can_be_moved, usage?.count ?: 0), stringResource(R.string.t_move), { move = false }) { move = false; work { moved.format(Graph.library.moveAll(it)) } }
+    if (move) Ask(stringResource(R.string.t_move_your_recordings_too), pluralStringResource(R.plurals.all_x_recordings_can_be_moved, usage?.count ?: 0, usage?.count ?: 0), stringResource(R.string.t_move), { move = false }) { move = false; work { val n = Graph.library.moveAll(it); res.getQuantityString(R.plurals.x_recordings_moved, n, n) } }
 }
 
 @Composable
@@ -436,7 +435,7 @@ fun AboutScreen(back: () -> Unit, go: (String) -> Unit) {
                     (s as? Updater.State.Loading)?.let { l -> Spacer(Modifier.height(10.dp)); LinearProgressIndicator({ l.part }, Modifier.fillMaxWidth()) }
                     Spacer(Modifier.height(12.dp))
                     Row {
-                        if (r != null && (s is Updater.State.Available || s is Updater.State.Failed)) { Button({ install(r) }) { Text(stringResource(R.string.t_install)) }; Spacer(Modifier.width(8.dp)); TextButton({ p.updateSkipped.value = r.version; web(r.page) }) { Text(stringResource(R.string.t_details)) } }
+                        if (r != null && (s is Updater.State.Available || s is Updater.State.Failed)) { Button({ install(r) }) { Text(stringResource(R.string.t_install)) }; Spacer(Modifier.width(8.dp)); TextButton({ web(r.page) }) { Text(stringResource(R.string.t_details)) }; if (p.updateCheck.value && p.updateSkipped.value != r.version) TextButton({ p.updateSkipped.value = r.version; Graph.updater.dismiss() }) { Text(stringResource(R.string.t_skip)) } }
                         else if (s !is Updater.State.Loading && s !is Updater.State.Installing) Button({ scope.launch { Graph.updater.check(true) } }, enabled = s != Updater.State.Checking) { Text(stringResource(R.string.t_check_now)) }
                     }
                 }

@@ -190,6 +190,8 @@ class Capture(private val sources: Sources, val session: String, private val fir
     /** The app no longer reads. */
     @Volatile var orphaned = false
         private set
+    private var orphanedAt = 0L
+    val orphanedMs get() = if (orphanedAt == 0L) 0 else (System.nanoTime() - orphanedAt) / 1_000_000
     private var spool: OutputStream? = null
     private var spooled = 0L
 
@@ -249,8 +251,9 @@ class Capture(private val sources: Sources, val session: String, private val fir
     }
 
     private fun toSpool(f: ByteArray) = runCatching {
+        if (orphanedAt == 0L) orphanedAt = System.nanoTime()
         if (spooled > MAX_SPOOL || spoolDir.usableSpace < 300L shl 20) return@runCatching
-        val s = spool ?: File(spoolDir, "$session-${System.currentTimeMillis()}.spool").also { it.createNewFile(); Os.chmod(it.path, 384) /* 0600 */ }.outputStream().buffered(64 * 1024).also {
+        val s = spool ?: File(spoolDir, "$session-${System.currentTimeMillis()}.spool").also { it.createNewFile(); Os.chmod(it.path, 384) /* 0600 */; if (Process.myUid() == 0) Os.chown(it.path, 2000, 2000) }.outputStream().buffered(64 * 1024).also {
             spool = it
             it.write(Wire.pack(Wire.INFO, JSONObject().put("session", session).put("rate", rate).put("voip", (active?.rung ?: first).let { it.voip && !it.phone }).put("atMs", (System.nanoTime() - start) / 1_000_000).toString().toByteArray()))
         }

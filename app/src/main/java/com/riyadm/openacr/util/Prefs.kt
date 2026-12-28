@@ -43,6 +43,7 @@ class Prefs(ctx: Context) {
 
     // What gets recorded
     val autoRecord = text("auto_record", "all") // all, listed, off
+    val autoBefore = text("auto_before", "all")
     val recordIncoming = bool("record_incoming", true)
     val recordOutgoing = bool("record_outgoing", true)
     val recordVoip = bool("record_voip", true)

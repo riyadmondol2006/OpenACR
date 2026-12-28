@@ -6,6 +6,7 @@ import java.io.DataInputStream
 import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 
 /**
@@ -78,6 +79,37 @@ class JournalWriter(val file: File, header: JSONObject, append: Boolean = false)
 
 class JournalRecord(val type: Byte, val ptsUs: Long, val data: ByteArray) {
     fun json() = JSONObject(String(data))
+}
+
+/** Adds the audio of an interrupted recording to the one it belongs to. May be cut off at any point and repeated. */
+object Parts {
+    /** Runs [write] between two marks. Does nothing when [part] is in there already; a half-written part is removed first. */
+    fun add(file: File, part: String, write: (JournalWriter) -> Unit) {
+        val (keep, done) = scan(file)
+        if (part in done) return
+        RandomAccessFile(file, "rw").use { it.setLength(keep) }
+        val w = JournalWriter(file, JSONObject(), append = true)
+        try {
+            w.event(0, JSONObject().put("begin", part))
+            write(w)
+            w.event(0, JSONObject().put("end", part))
+        } finally { w.close() }
+    }
+
+    fun holds(file: File, part: String) = part in scan(file).second
+    fun isEdge(e: JSONObject) = e.has("begin") || e.has("end")
+
+    /** The length up to the first part that was not finished, and the names of those that were. */
+    private fun scan(file: File): Pair<Long, Set<String>> {
+        var at = 4L
+        var open = -1L
+        val done = HashSet<String>()
+        for (r in JournalReader(file).records()) {
+            if (r.type == JournalWriter.EVENT) { val e = r.json(); if (e.has("begin")) open = at else if (e.has("end")) { open = -1; done += e.getString("end") } }
+            at += 13 + r.data.size
+        }
+        return (if (open >= 0) open else at) to done
+    }
 }
 
 /** Reads a journal. A cut-off or damaged tail simply ends the sequence. */

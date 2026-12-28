@@ -70,7 +70,8 @@ class CallDirector(private val ctx: Context) : CallBrain.Out {
 
     override fun callEnded(info: CallInfo) {
         _call.value = null
-        Graph.recorder.stop()
+        // A voice note has nothing to do with the call.
+        if (Graph.recorder.live.value?.info?.kind != Kind.MIC) Graph.recorder.stop()
         Overlay.hideControls()
         RecordingService.refresh(ctx)
     }
@@ -97,6 +98,7 @@ class CallDirector(private val ctx: Context) : CallBrain.Out {
     override suspend fun waitingDeclined(since: Long) = Graph.contacts.declined(since, _call.value?.logAfter ?: 0)
 
     override fun audioModeNow() = ctx.audioManager.mode
+    override fun ownMode() = Graph.recorder.holdsMode
     override fun isCallApp(pkg: String) = VoipApps.isCallApp(pkg)
     override fun splitCalls() = prefs.splitCalls.value
 

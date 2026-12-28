@@ -50,6 +50,9 @@ class Remote(val id: String, val name: String, val size: Long)
 /** Trouble with one recording. The others can still be copied. */
 class FileProblem(message: String) : IOException(message)
 
+/** The server is not the one that was set up, or was installed anew. */
+class IdentityChanged : IOException("The server's identity has changed. If you expected that, choose Change sign-in or address and accept the new one.")
+
 interface Provider : AutoCloseable {
     /** Proves that the settings work. Throws a readable error if not. */
     fun test()
@@ -102,6 +105,9 @@ class Token(private val c: JSONObject, private val o: OAuth, private val save: (
 
     fun request(url: String) = Request.Builder().url(url).header("Authorization", "Bearer ${get()}")
 
+    /** Remembers whose account this is, to notice a change to another one. */
+    fun account(id: String) { if (id.isNotEmpty() && c.optString("account") != id) { c.put("account", id); save(c) } }
+
     /** Runs a request, once more with a new token if the server rejects the old one. */
     fun call(build: (String) -> Request): String = try { ask(build(get())) } catch (e: Http.Failed) { if (e.code != 401) throw e; ask(build(get(true))) }
 }
@@ -112,7 +118,7 @@ class Drive(private val t: Token) : Provider {
     private val api = "https://www.googleapis.com/drive/v3"
     private val folders = HashMap<String, String>()
 
-    override fun test() { root() }
+    override fun test() { root(); t.account(JSONObject(t.call { Request.Builder().url("$api/about?fields=user(permissionId)").bearer(it).build() }).optJSONObject("user")?.optString("permissionId").orEmpty()) }
     private fun root() = folder("OpenACR", null)
 
     private fun folder(name: String, parent: String?): String = folders.getOrPut("$parent/$name") {
@@ -151,7 +157,7 @@ class Drive(private val t: Token) : Provider {
 private fun fetch(r: Request, to: File) { Http.transfer.newCall(r).execute().use { it.checked(); to.outputStream().use { o -> it.body.byteStream().copyTo(o) } } }
 
 class Dropbox(private val t: Token) : Provider {
-    override fun test() { t.call { Request.Builder().url("https://api.dropboxapi.com/2/users/get_current_account").bearer(it).post(ByteArray(0).toRequestBody(null)).build() } }
+    override fun test() { t.account(JSONObject(t.call { Request.Builder().url("https://api.dropboxapi.com/2/users/get_current_account").bearer(it).post(ByteArray(0).toRequestBody(null)).build() }).optString("account_id")) }
 
     /** Header values must be plain ASCII, so other letters are written as escapes. */
     private fun ascii(j: JSONObject) = j.toString().map { if (it.code in 32..126) it.toString() else "\\u%04x".format(it.code) }.joinToString("")
@@ -193,7 +199,7 @@ private fun java.io.InputStream.readNBytesCompat(n: Int): ByteArray { val b = By
 
 class OneDrive(private val t: Token) : Provider {
     private val root = "https://graph.microsoft.com/v1.0/me/drive/special/approot"
-    override fun test() { t.call { Request.Builder().url(root).bearer(it).build() } }
+    override fun test() { t.account(JSONObject(t.call { Request.Builder().url(root).bearer(it).build() }).optString("id")) }
 
     override fun upload(file: File, name: String, mime: String, folder: String?): String {
         val path = listOfNotNull(folder, name).joinToString("/") { Uri.encode(it) }
@@ -271,6 +277,9 @@ class Ftp(private val c: JSONObject) : Provider {
     private val tls = c.optBoolean("tls", true)
     private val dir = c.optString("path").trim('/')
     private var open: FTPClient? = null
+    /** Where paths begin: at the top if the user wrote it that way, else in the folder the server opens after signing in. */
+    private var start = "/"
+    private val root get() = listOf(start.trim('/'), dir, "OpenACR").filter { it.isNotEmpty() }.joinToString("/", "/")
 
     private fun client(): FTPClient = open ?: (if (tls) FTPSClient(false) else FTPClient()).also { f ->
         f.connectTimeout = 15_000
@@ -289,12 +298,13 @@ class Ftp(private val c: JSONObject) : Provider {
         f.enterLocalPassiveMode()
         f.setFileType(FTP.BINARY_FILE_TYPE)
         f.setDataTimeout(java.time.Duration.ofSeconds(60))
+        if (!c.optString("path").startsWith("/")) start = f.printWorkingDirectory()?.takeIf { it.startsWith("/") } ?: "/"
         open = f
     }
 
     private fun enter(vararg parts: String) {
         val f = client()
-        f.changeWorkingDirectory("/")
+        f.changeWorkingDirectory(start)
         for (p in parts.flatMap { it.split('/') }.filter { it.isNotEmpty() }) if (!f.changeWorkingDirectory(p) && !(f.makeDirectory(p) && f.changeWorkingDirectory(p))) throw IOException("Cannot open folder $p")
     }
 
@@ -308,10 +318,10 @@ class Ftp(private val c: JSONObject) : Provider {
         // Under another name until it is complete, so a half file is never taken for a backup.
         if (!file.inputStream().use { f.storeFile("$n.part", it) }) throw IOException("Upload failed: ${f.replyString?.trim()}")
         if (!f.rename("$n.part", n)) throw IOException("Upload failed: ${f.replyString?.trim()}")
-        return listOfNotNull(dir.ifEmpty { null }, "OpenACR", folder, n).joinToString("/", "/")
+        return listOfNotNull(root, folder, n).joinToString("/")
     }
 
-    override fun list(): List<Remote> { enter(dir, "OpenACR"); return ArrayList<Remote>().also { walk("/" + listOf(dir, "OpenACR").filter { it.isNotEmpty() }.joinToString("/"), it, 0) } }
+    override fun list(): List<Remote> { enter(dir, "OpenACR"); return ArrayList<Remote>().also { walk(root, it, 0) } }
     private fun walk(path: String, out: MutableList<Remote>, depth: Int) {
         for (e in client().listFiles(path)) { if (e == null || e.name == "." || e.name == "..") continue; if (e.isDirectory) { if (depth < 2) walk("$path/${e.name}", out, depth + 1) } else out += Remote("$path/${e.name}", e.name, e.size) }
     }
@@ -339,7 +349,7 @@ class Sftp(private val c: JSONObject, private val save: (JSONObject) -> Unit) : 
         }
         s.setConfig("StrictHostKeyChecking", if (known.isEmpty()) "no" else "yes")
         s.timeout = 20_000
-        try { s.connect(20_000) } catch (e: JSchException) { throw if (e is JSchHostKeyException) IOException("The server's identity has changed. Set up this backup again if that is expected.") else e }
+        try { s.connect(20_000) } catch (e: JSchException) { throw if (e is JSchHostKeyException) IdentityChanged() else e }
         if (known.isEmpty()) { c.put("hostKey", s.hostKey.type + " " + s.hostKey.key); save(c) }
         session = s
         (s.openChannel("sftp") as ChannelSftp).also { it.connect(20_000); open = it }

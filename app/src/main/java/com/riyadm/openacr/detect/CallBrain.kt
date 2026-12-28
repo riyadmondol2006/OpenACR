@@ -35,6 +35,8 @@ class CallBrain(private val scope: CoroutineScope, private val now: () -> Long, 
         /** Whether the running call belongs to the phone itself. Calling apps can report theirs to the system too. */
         fun phoneCallNow(): Boolean?
         fun audioModeNow(): Int
+        /** True while OpenACR itself changed the audio mode to hear better. */
+        fun ownMode(): Boolean
         /** True while another app uses the microphone. */
         fun othersRecord(): Boolean
         /** True when [pkg] is an app that makes calls, or one the user added. */
@@ -131,6 +133,11 @@ class CallBrain(private val scope: CoroutineScope, private val now: () -> Long, 
     // Internet calls
 
     fun onAudioMode(newMode: Int, app: String?, @Suppress("UNUSED_PARAMETER") via: Via) {
+        if (newMode == IN_COMMUNICATION && current?.kind == Kind.PHONE) {
+            if (out.ownMode()) return
+            // Not a call of the phone itself after all, or one that ended on top of an internet call.
+            if (out.phoneCallNow() == false) { pendingPhone?.cancel(); pendingSplit?.cancel(); phone = Phone.IDLE; ringingNumber = null; waitingNumber = null; end() }
+        }
         if (app != null) modeApp = app
         else if (newMode != mode && newMode != IN_COMMUNICATION) modeApp = null
         mode = newMode
@@ -146,7 +153,8 @@ class CallBrain(private val scope: CoroutineScope, private val now: () -> Long, 
         }
         reconsider()
         val cur = current
-        if (cur?.kind == Kind.VOIP && cur.appPackage == null && app != null) change(cur.copy(appPackage = app))
+        // Another recorder or an assistant may have been taken for the caller at first.
+        if (cur?.kind == Kind.VOIP && app != null && app != cur.appPackage && (cur.appPackage == null || out.isCallApp(app) && !out.isCallApp(cur.appPackage))) change(cur.copy(appPackage = app))
     }
 
     fun onNotification(key: String, pkg: String, name: String?, incoming: Boolean) {
@@ -196,11 +204,12 @@ class CallBrain(private val scope: CoroutineScope, private val now: () -> Long, 
             }
         } else {
             pendingStart?.cancel(); pendingStart = null
+            // While the phone rings, the internet call goes on.
             if (cur?.kind == Kind.VOIP && pendingEnd?.isActive != true) pendingEnd = scope.launch {
                 delay(1500)
                 // Some apps drop the mode for a moment while switching to a headset.
                 mode = out.audioModeNow()
-                if (current?.kind == Kind.VOIP && mode != IN_COMMUNICATION && (phone != Phone.IDLE || !noticed())) end()
+                if (current?.kind == Kind.VOIP && phone != Phone.RINGING && mode != IN_COMMUNICATION && (phone != Phone.IDLE || !noticed())) end()
             }
         }
     }

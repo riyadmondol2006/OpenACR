@@ -34,7 +34,8 @@ class Store(private val ctx: Context) {
     } ?: standard.path.substringAfter("/0/")
 
     /** Copies a finished file to its place. Falls back step by step, because a full or missing card must not cost a recording. */
-    fun save(from: File, base: String, ext: String, mime: String): Saved {
+    fun save(from: File, base: String, ext: String, mime: String, onlyThere: Boolean = false): Saved {
+        if (onlyThere) return picked?.let { saveTo(it, from, "$base.$ext", mime) } ?: saveTo(standard, from, base, ext)
         picked?.let { t -> runCatching { return saveTo(t, from, "$base.$ext", mime) }.onFailure { Graph.log.add("storage", "Your folder could not be used, saved to ${standard.name} instead: ${it.message}") } }
         for (dir in listOf(standard, inside)) runCatching { return saveTo(dir, from, base, ext) }.onFailure { android.util.Log.w("OpenACR", "store ${dir.path}", it) }
         throw IOException("No storage accepts the recording")
@@ -67,8 +68,13 @@ class Store(private val ctx: Context) {
     /** @return false when the file is still there afterwards */
     fun delete(uri: String): Boolean = uri.toUri().let { u ->
         if (u.scheme == ContentResolver.SCHEME_FILE) File(u.path!!).let { !it.exists() || it.delete() || !it.exists() }
-        else runCatching { DocumentsContract.deleteDocument(ctx.contentResolver, u) }.getOrElse { !exists(uri) }
+        else runCatching { DocumentsContract.deleteDocument(ctx.contentResolver, u) }.getOrElse { reachable(u) && !exists(uri) }
     }
+
+    /** False while the memory card with this file is not in the phone. Its files are not gone then. */
+    private fun reachable(u: Uri): Boolean = !DocumentsContract.isTreeUri(u) || runCatching {
+        ctx.contentResolver.query(DocumentsContract.buildDocumentUriUsingTree(u, DocumentsContract.getTreeDocumentId(u)), arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null)?.use { it.moveToFirst() } == true
+    }.getOrDefault(false)
 
     fun share(uri: String): Uri = uri.toUri().let { u -> if (u.scheme == ContentResolver.SCHEME_FILE) FileProvider.getUriForFile(ctx, ctx.packageName + ".files", File(u.path!!)) else u }
 
