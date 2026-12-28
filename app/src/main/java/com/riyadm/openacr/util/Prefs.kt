@@ -35,6 +35,8 @@ class Prefs(ctx: Context) {
     // Setup
     val onboarded = bool("onboarded", false).local()
     val engineMethod = text("engine_method", "").local()
+    /** Ways to start the engine that have worked here before. If the chosen one fails, these are tried. */
+    val engineKnown = set("engine_known").local()
     val selfHeal = bool("self_heal", true)
     val hadAccessibility = bool("had_accessibility", false).local()
     val hadListener = bool("had_listener", false).local()

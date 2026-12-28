@@ -103,6 +103,7 @@ fun Onboarding(done: () -> Unit) {
                         if (ready) item { Group { Item(stringResource(R.string.t_the_engine_is_running), stringResource(R.string.t_both_sides_will_be_recorded_in), Icons.Rounded.CheckCircle, voices.good) } }
                         if (ready) item { FinishSetup() }
                         engineSetup(engine.state, Privileged.rootLikely, engine.start, ctx, engine.step, engine.developer, engine.wifi)
+                        if (!ready) withoutEngine(Graph.keeper.accessibilityOn, ctx)
                     }
                     3 -> {
                         head { stringResource(R.string.t_stay_awake_for_calls) to stringResource(R.string.t_these_keep_recording_reliable_openacr_uses) }

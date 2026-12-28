@@ -57,6 +57,7 @@
     <string name="need_passphrase_backup">Encryption is on, but this phone does not know the passphrase. Enter it under Backup.</string>
     <string name="file_missing">%1$s is missing</string>
     <string name="update_confirm">Tap to finish the update</string>
+    <string name="backup_paused">Backup to %1$s is not working</string>
     <string name="backing_up">Backing up to %1$s</string>
     <string name="update_ready">OpenACR %1$s is available</string>
     <string name="update_tap">Tap to see what is new and install it.</string>
@@ -640,4 +641,10 @@
     <string name="t_change_sign_in_or_address">Change sign-in or address</string>
     <string name="t_some_files_could_not_be_deleted">Some files could not be deleted. They may belong to an earlier installation.</string>
     <string name="t_recording_controls">Recording controls</string>
+    <string name="t_or_keep_it_simple">Or keep it simple</string>
+    <string name="t_only_the_accessibility_service">Only the accessibility service</string>
+    <string name="t_nothing_to_pair_and_nothing_else">Nothing to pair and nothing else to install. Your voice is clear. On Android 10 and later the other person is often faint, because Android only leaves the microphone. The loudspeaker helps.</string>
+    <string name="t_it_is_on">It is on</string>
+    <string name="t_it_also_takes_over_by_itself">It also takes over by itself whenever the engine is not running.</string>
+    <string name="t_turn_it_on">Turn it on</string>
 </resources>

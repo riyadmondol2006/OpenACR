@@ -51,7 +51,7 @@ internal class Input(val name: String, private val record: AudioRecord, private 
                     val pcm = rs[c].process(one, n / ch)
                     for (l in lanes[c]) mixer.write(l, pcm, pcm.size, t)
                 }
-            } else if (n < 0 || ++errors > 50) { dead = running; break } else Thread.sleep(20)
+            } else if (n < 0 || ++errors > 50) { if (running) { Log.w(ShellEnv.TAG, "input $name ended: $n after $errors empty reads"); dead = true }; break } else Thread.sleep(20)
         }
     }
 
@@ -105,7 +105,8 @@ class Sources(private val ctx: Context) {
         }
         val mixB = Class.forName("$pkg.AudioMix\$Builder")
         val mix = mixB.getConstructor(rule.javaClass).newInstance(rule).let { b ->
-            val f = AudioFormat.Builder().setSampleRate(48000).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
+            // Android gives media sound to such a capture only at up to 16 kHz.
+            val f = AudioFormat.Builder().setSampleRate(if (wide) 16000 else 48000).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
             mixB.getMethod("setFormat", AudioFormat::class.java).invoke(b, f)
             mixB.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(b, 3) // loop back and keep rendering
             mixB.getMethod("build").invoke(b)!!
@@ -180,7 +181,7 @@ class Sources(private val ctx: Context) {
  * A running capture. Audio goes into the pipe the app reads. Should the app go away, it goes into a file instead,
  * which the app collects when it is back.
  */
-class Capture(private val sources: Sources, val session: String, first: Rung, private val rate: Int, native: Int, private var out: OutputStream?, private val spoolDir: File, private val abandoned: () -> Boolean, private val onEnd: (Capture) -> Unit) {
+class Capture(private val sources: Sources, val session: String, private val first: Rung, private val rate: Int, native: Int, private var out: OutputStream?, private val spoolDir: File, private val abandoned: () -> Boolean, private val onEnd: (Capture) -> Unit) {
     private val start = System.nanoTime()
     private val mixer = TimelineMixer(rate, 2, start)
     private val queue = ArrayBlockingQueue<ByteArray>(400)
@@ -220,7 +221,8 @@ class Capture(private val sources: Sources, val session: String, first: Rung, pr
         var tick = 0
         while (running) {
             Thread.sleep(100)
-            while (true) offer(Wire.pack(mixer.read(System.nanoTime(), rate / 5) ?: break))
+            // One look at the clock per round. Asking again would find a few new samples every time and never end.
+            for (block in mixer.due(System.nanoTime(), rate / 5)) offer(Wire.pack(block))
             // An input that just died is reported at once, everything else every two seconds.
             if (++tick % 20 == 0 || active?.dead == true && tick % 5 == 0) report()
             // Without a reader and without a call there is nothing left to record.
@@ -234,10 +236,10 @@ class Capture(private val sources: Sources, val session: String, first: Rung, pr
             val f = queue.poll(5, TimeUnit.SECONDS) ?: if (running) continue else break
             if (f === END) break
             val o = out
-            if (o != null && !orphaned) try { o.write(f); continue } catch (_: IOException) {
+            if (o != null && !orphaned) try { o.write(f); continue } catch (e: IOException) {
                 if (!running) break // the app ended this recording and does not want the rest
                 orphaned = true
-                Log.w(ShellEnv.TAG, "app went away, keeping $session here")
+                Log.w(ShellEnv.TAG, "app went away (${e.message}), keeping $session here")
             }
             toSpool(f)
         }
@@ -250,7 +252,7 @@ class Capture(private val sources: Sources, val session: String, first: Rung, pr
         if (spooled > MAX_SPOOL || spoolDir.usableSpace < 300L shl 20) return@runCatching
         val s = spool ?: File(spoolDir, "$session-${System.currentTimeMillis()}.spool").also { it.createNewFile(); Os.chmod(it.path, 384) /* 0600 */ }.outputStream().buffered(64 * 1024).also {
             spool = it
-            it.write(Wire.pack(Wire.INFO, JSONObject().put("session", session).put("rate", rate).put("atMs", (System.nanoTime() - start) / 1_000_000).toString().toByteArray()))
+            it.write(Wire.pack(Wire.INFO, JSONObject().put("session", session).put("rate", rate).put("voip", (active?.rung ?: first).let { it.voip && !it.phone }).put("atMs", (System.nanoTime() - start) / 1_000_000).toString().toByteArray()))
         }
         s.write(f)
         spooled += f.size

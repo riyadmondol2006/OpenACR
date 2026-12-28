@@ -92,6 +92,16 @@ class SoundTest {
         for (t in 120_100..121_000 step 100) { m.write(0, ShortArray(16000) { 1 }, 16000, t * 1_000_000L); while (m.read((t - 900) * 1_000_000L, 1600) != null) Unit }
     }
 
+    @Test fun oneRoundGivesOneBlock() {
+        // Ten seconds in steps of a tenth must be about a hundred blocks, not thousands of splinters.
+        for (rate in listOf(16000, 48000)) {
+            val m = TimelineMixer(rate, 2, 0)
+            val blocks = (1..100).flatMap { m.due(it * 100_000_000L, rate / 5) }
+            assertTrue("${blocks.size} blocks", blocks.size in 95..101)
+            assertTrue(blocks.drop(1).all { it.size == rate / 10 * 2 })
+        }
+    }
+
     @Test fun levelerRaisesQuietSpeechAndNeverClips() {
         val rnd = Random(1)
         val lv = VoiceLeveler(16000, true, 0, 14f)

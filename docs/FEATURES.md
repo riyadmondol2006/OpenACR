@@ -1,6 +1,6 @@
 # Features, compared with Cube ACR
 
-What Cube ACR 2.4.281 and its Helper 1.0.32 offer, and where the same thing is in OpenACR. OpenACR was written from scratch: it contains no
+What Cube ACR (versions 2.4.281 and 2.4.299) and its Helper 1.0.32 offer, and where the same thing is in OpenACR. OpenACR was written from scratch: it contains no
 code, text or artwork of the original.
 
 ## Everything the original does

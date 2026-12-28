@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Error
@@ -231,6 +232,15 @@ private fun Step(n: Int, title: String, done: Boolean, text: String, action: @Co
     Column(Modifier.weight(1f), Arrangement.spacedBy(6.dp)) { Text(title, style = MaterialTheme.typography.titleMedium); if (!done) Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant); if (!done) action() }
 }
 
+/** For those who do not want to set anything up. */
+fun LazyListScope.withoutEngine(on: Boolean, ctx: Context) = item {
+    Group(stringResource(R.string.t_or_keep_it_simple)) {
+        Item(stringResource(R.string.t_only_the_accessibility_service), stringResource(R.string.t_nothing_to_pair_and_nothing_else), Icons.Rounded.AccessibilityNew)
+        if (on) Item(stringResource(R.string.t_it_is_on), stringResource(R.string.t_it_also_takes_over_by_itself), Icons.Rounded.CheckCircle, voices.good)
+        else ButtonLine(stringResource(R.string.t_turn_it_on)) { Fix.accessibility(ctx) }
+    }
+}
+
 /** State shared by both places that set up the engine. */
 class EngineState(val state: Privileged.State, val step: PairingService.Step, val developer: Boolean, val wifi: Boolean, val start: (Privileged.Method) -> Unit)
 
@@ -258,6 +268,8 @@ fun EngineScreen(back: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val heal by Graph.prefs.selfHeal.state()
+    val checks by Graph.keeper.checks.collectAsStateWithLifecycle()
+    LifecycleResumeEffect(Unit) { Graph.keeper.check(); onPauseOrDispose {} }
     val tuning by remember { Graph.db.misc().allTuning() }.collectAsStateWithLifecycle(emptyList())
     Page(stringResource(R.string.t_recording_engine), back) {
         item { Text(stringResource(R.string.t_android_does_not_let_apps_listen), color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -275,6 +287,7 @@ fun EngineScreen(back: () -> Unit) {
             item { FinishSetup { Divide(); Toggle(stringResource(R.string.t_repair_itself), stringResource(R.string.t_switches_openacrs_own_services_back_on), heal) { Graph.prefs.selfHeal.value = it } } }
         }
         engineSetup(e.state, Privileged.rootLikely, e.start, ctx, e.step, e.developer, e.wifi)
+        withoutEngine(checks.none { it.item == Item.ACCESSIBILITY && it.level != Level.OK } && Graph.keeper.accessibilityOn, ctx)
         if (tuning.isNotEmpty()) item {
             Group(stringResource(R.string.t_what_works_on_this_phone)) {
                 tuning.groupBy { it.situation }.entries.forEachIndexed { i, (s, l) ->

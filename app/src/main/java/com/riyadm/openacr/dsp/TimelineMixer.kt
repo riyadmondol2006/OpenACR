@@ -37,6 +37,9 @@ class TimelineMixer(private val rate: Int, private val sources: Int, private val
         writePos[source] = start + length
     }
 
+    /** Everything that is due at [nowNs], in blocks of at most [maxFrames]. */
+    fun due(nowNs: Long, maxFrames: Int): List<ShortArray> = buildList { while (true) add(read(nowNs, maxFrames) ?: break) }
+
     /** Interleaved frames that are due at [nowNs]; null when nothing is due yet. */
     @Synchronized
     fun read(nowNs: Long, maxFrames: Int): ShortArray? {

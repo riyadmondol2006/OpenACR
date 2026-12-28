@@ -66,7 +66,7 @@ class Contacts(private val ctx: Context) {
     /** The call log entry of a call that started around [at]. */
     suspend fun logged(at: Long, afterId: Long = 0, windowMs: Long = 20_000): LoggedCall? = calls(at - 4 * 3_600_000L, System.currentTimeMillis() + 60_000).filter { it.id > afterId }
         // The log notes when a call began to ring, a recording may begin when it is answered or later.
-        .filter { at - it.at in -windowMs..(it.seconds * 1000 + windowMs * 6) }.minByOrNull { abs(it.at - at) }
+        .filter { at - it.at in -windowMs..(it.seconds * 1000 + if (afterId > 0) windowMs * 6 else windowMs) }.minByOrNull { abs(it.at - at) }
 
     suspend fun calls(from: Long, to: Long): List<LoggedCall> = withContext(Dispatchers.IO) {
         if (!may(Manifest.permission.READ_CALL_LOG)) return@withContext emptyList()

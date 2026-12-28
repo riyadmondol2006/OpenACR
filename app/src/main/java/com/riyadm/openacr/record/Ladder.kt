@@ -67,11 +67,21 @@ class Ladder(private val candidates: List<Rung>, private val phone: Boolean) {
         }
         if (resting) return if (here >= restMs) probeAgain() else null
         // During a second look nothing is expected at once, so four seconds of nothing are enough.
-        return if (both || zeroThem >= (if (round > 0) 4000 else if (phone) 8000 else 12_000)) next() else null
+        // The network often needs a few seconds before anything is on the line.
+        return if (zeroThem >= (if (round > 0) 4000 else if (phone) 8000 else 12_000)) next() else null
     }
 
     /** The current method could not be opened, or stopped delivering. */
-    fun failed(why: String): Rung? { score().broken = why; broken[current] = (broken[current] ?: 0) + 1; return next() }
+    fun failed(why: String): Rung {
+        val r = current
+        score().broken = why
+        broken[r] = (broken[r] ?: 0) + 1
+        val to = next() ?: r
+        if (to != r) return to
+        // Whatever happens, another method gets its turn before the broken one does again.
+        val others = candidates.filter { it != r }
+        return go(others.filter(::usable).minByOrNull { scores[it]?.broken != null } ?: others.minByOrNull { broken[it] ?: 0 } ?: r)
+    }
 
     private fun next(): Rung? {
         tried += current

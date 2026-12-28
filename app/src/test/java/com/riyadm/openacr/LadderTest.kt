@@ -99,9 +99,15 @@ class LadderTest {
 
     @Test fun everyMethodFailingToOpenStillLeavesOne() {
         val l = phone()
-        repeat(40) { l.failed("no") }
-        assertTrue(l.current in Rung.entries)
-        assertNull(l.observe(voice, voice, 100, false, false))
+        val seen = HashSet<Rung>()
+        repeat(40) { val before = l.current; assertTrue("moves on", l.failed("no") != before); seen += l.current }
+        assertEquals("every method got a chance", 6, seen.size)
+    }
+
+    @Test fun oldAndroidWithoutTheLineFallsBackToTheMicrophone() {
+        val l = Ladder(listOf(Rung.VOICE_CALL, VOICE_RECOGNITION, VOICE_COMMUNICATION), true)
+        assertEquals(VOICE_RECOGNITION, l.failed("no such source"))
+        assertTrue("the other microphone gets its turn too", (1..3).map { l.failed("no") }.contains(VOICE_COMMUNICATION))
     }
 
     // Learning

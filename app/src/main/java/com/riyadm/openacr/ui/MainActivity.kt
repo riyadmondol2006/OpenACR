@@ -120,7 +120,7 @@ class MainActivity : FragmentActivity() {
         if (i.action == "android.service.quicksettings.action.QS_TILE_PREFERENCES") { route.value = "settings"; return }
         // The activity is exported, so another app could send a route. Only known ones are followed, and none of them changes anything.
         val r = runCatching { i.getStringExtra("route") }.getOrNull() ?: return
-        if (r in setOf("health", "about", "playing", "settings") || r.matches(Regex("recording/\\d{1,18}"))) route.value = r
+        if (r in setOf("health", "about", "playing", "settings", "s/backup") || r.matches(Regex("recording/\\d{1,18}"))) route.value = r
     }
 
     /** Every way of opening another app from here passes through this, also file pickers and the browser for signing in. */

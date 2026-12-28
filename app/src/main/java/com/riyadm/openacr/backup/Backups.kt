@@ -198,7 +198,12 @@ class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
     override suspend fun doWork(): Result {
         if (Graph.db.misc().activeTargets().isEmpty()) return Result.success()
         val ok = Graph.backups.run { p -> runCatching { setForeground(info(p)) } }
-        return if (ok) Result.success() else if (runAttemptCount < 5) Result.retry() else Result.failure()
+        if (ok) { Notifications.cancel(applicationContext, Notifications.ID_BACKUP_TROUBLE); return Result.success() }
+        if (runAttemptCount < 5) return Result.retry()
+        // Sign-ins expire and passwords change. Nobody looks at the backup page to find that out.
+        val bad = Graph.db.misc().activeTargets().filter { it.lastError != null }
+        if (bad.isNotEmpty()) Notifications.show(applicationContext, Notifications.ID_BACKUP_TROUBLE, Notifications.builder(applicationContext, Notifications.ATTENTION).setContentTitle(applicationContext.getString(R.string.backup_paused, bad.joinToString { it.title })).setContentText(bad.first().lastError).setAutoCancel(true).setContentIntent(Notifications.open(applicationContext, "s/backup")).build())
+        return Result.failure()
     }
 
     private fun info(p: Backups.Progress): ForegroundInfo {

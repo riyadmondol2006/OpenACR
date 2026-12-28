@@ -65,7 +65,7 @@ object Privileged {
         ctx = context.applicationContext
         adb = AdbLink(ctx)
         Graph.scope.launch(Dispatchers.IO) { runCatching { adb.tidy() } }
-        Shizuku.addBinderReceivedListenerSticky { if (Graph.prefs.engineMethod.value == Method.SHIZUKU.id && !ready) reconnect() }
+        Shizuku.addBinderReceivedListenerSticky { if (method != null && Method.SHIZUKU.id in Graph.prefs.engineKnown.value + Graph.prefs.engineMethod.value && !ready) reconnect() }
     }
 
     private val version by lazy { DaemonMain.version(ctx.packageManager.getPackageInfo(ctx.packageName, 0)) }
@@ -82,10 +82,15 @@ object Privileged {
                 // Left over from before the engine was switched off.
                 if (method == null && waiting == null) { d.quit(); return@launch }
                 val known = daemon
-                if (known != null && known.asBinder() === d.asBinder() && ready) return@launch
+                if (known != null && ready) {
+                    if (known.asBinder() === d.asBinder()) return@launch
+                    // Two engines would fight over the same call. The one that is connected stays, unless it is from an older version.
+                    if (Graph.recorder.active) return@launch
+                    if (known.version() == version) { d.quit(); return@launch }
+                }
                 if (d.version() != version && !Graph.recorder.active) {
                     // The app was updated while an older daemon kept running. It starts its successor itself.
-                    if (method == Method.SHIZUKU || via == Method.SHIZUKU) { runCatching { d.quit() }; if (waiting == null) reconnect(); return@launch }
+                    if (via == Method.SHIZUKU) { runCatching { d.quit() }; if (waiting == null) reconnect(); return@launch }
                     runCatching { d.relaunch() }
                     delay(7000)
                     // Should the new one not come up, the old one is still far better than none.
@@ -95,7 +100,7 @@ object Privileged {
                 d.attach(token, callback)
                 daemon = d
                 bornAt = SystemClock.elapsedRealtime()
-                val m = via ?: method ?: Method.ROOT
+                val m = via ?: usedNow ?: method ?: Method.ROOT
                 _state.value = State.Ready(m, probed)
                 waiting?.complete(d)
                 if (!Graph.recorder.active) { probed = d.probe().abilities(); _state.value = State.Ready(m, probed) }
@@ -126,6 +131,19 @@ object Privileged {
     /** Starts the daemon the given way and waits until it answers. */
     suspend fun connect(m: Method): Boolean = lock.withLock {
         if (ready) return true
+        if (attempt(m)) return true
+        // The chosen way does not work right now. Any other that the user has set up will do as well.
+        val first = _state.value
+        for (other in spares(m)) if (attempt(other)) { Graph.log.add("repair", "The engine could not be started with ${m.id}, so ${other.id} was used"); return true }
+        _state.value = first
+        false
+    }
+
+    private fun spares(m: Method) = Method.entries.filter {
+        it != m && it.id in Graph.prefs.engineKnown.value && when (it) { Method.ROOT -> rootLikely; Method.SHIZUKU -> shizukuAllowed; Method.ADB -> adb.paired && adb.onWifi }
+    }
+
+    private suspend fun attempt(m: Method): Boolean {
         _state.value = State.Connecting(m)
         val answer = CompletableDeferred<IRecorderDaemon>().also { waiting = it }
         // A daemon that is still running reports by itself shortly after the app's process started.
@@ -140,8 +158,14 @@ object Privileged {
         }
         waiting = null
         if (got == null && !ready) _state.value = State.Failed(m, error ?: "The engine did not answer")
-        got != null || ready
+        if (got == null && !ready) return false
+        Graph.prefs.engineKnown.value += m.id
+        usedNow = m
+        return true
     }
+
+    /** How the running engine was started, which may differ from the chosen way. */
+    @Volatile private var usedNow: Method? = null
 
     private suspend fun launchDaemon(m: Method) {
         when (m) {

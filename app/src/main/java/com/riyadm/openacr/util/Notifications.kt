@@ -30,6 +30,7 @@ object Notifications {
     const val ID_BACKUP = 5
     const val ID_UPDATE = 6
     const val ID_TRANSCRIBE = 7
+    const val ID_BACKUP_TROUBLE = 8
 
     fun createChannels(ctx: Context) {
         fun ch(id: String, name: Int, level: Int) = NotificationChannel(id, ctx.getString(name), level).apply { setShowBadge(false); if (level <= NotificationManager.IMPORTANCE_LOW) setSound(null, null) }

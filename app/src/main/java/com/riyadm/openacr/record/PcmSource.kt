@@ -2,12 +2,14 @@ package com.riyadm.openacr.record
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.util.Log
 import com.riyadm.openacr.dsp.Resampler
 import com.riyadm.openacr.priv.IRecorderDaemon
 import com.riyadm.openacr.priv.Wire
@@ -47,7 +49,7 @@ class DaemonSource(private val daemon: IRecorderDaemon, private val session: Str
                 if (f.type == Wire.PCM) put(Chunk(f.samples(), 2))
                 else if (f.type == Wire.INFO) JSONObject(f.text()).let { silenced = it.optBoolean("silenced"); dead = it.optBoolean("dead") }
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) { if (!closed) Log.w("OpenACR.recorder", "pipe", e) }
         ended = true
     }, "daemon-pcm").apply { start() }
 
@@ -80,16 +82,26 @@ class MicSource(ctx: Context, rung: Rung, private val rate: Int) : PcmSource() {
         }
         val fmt = AudioFormat.Builder().setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
         val size = maxOf(AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT), rate * 2)
-        val b = AudioRecord.Builder().setAudioSource(source).setAudioFormat(fmt).setBufferSizeInBytes(size)
+        // Android 8.0 knows this source but forgot it in the list of allowed ones.
+        val old = if (rung == Rung.VOICE_CALL && Build.VERSION.SDK_INT < 28) runCatching { withSource(source, fmt, size) }.getOrNull() else null
+        val b = AudioRecord.Builder().setAudioSource(if (old != null) MediaRecorder.AudioSource.MIC else source).setAudioFormat(fmt).setBufferSizeInBytes(size)
         if (Build.VERSION.SDK_INT >= 31) b.setContext(ctx)
         if (Build.VERSION.SDK_INT >= 30) b.setPrivacySensitive(false)
-        record = b.build()
+        record = old ?: b.build()
         try {
             check(record.state == AudioRecord.STATE_INITIALIZED) { "not available" }
             record.startRecording()
             check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "refused" }
         } catch (t: Throwable) { record.release(); throw t }
         thread = Thread({ loop() }, "mic-pcm").apply { start() }
+    }
+
+    @SuppressLint("DiscouragedPrivateApi", "SoonBlockedPrivateApi")
+    private fun withSource(source: Int, fmt: AudioFormat, size: Int): AudioRecord {
+        val a = AudioAttributes.Builder().build()
+        AudioAttributes::class.java.getDeclaredField("mSource").apply { isAccessible = true }.setInt(a, source)
+        val int = Int::class.javaPrimitiveType
+        return AudioRecord::class.java.getConstructor(AudioAttributes::class.java, AudioFormat::class.java, int, int).newInstance(a, fmt, size, 0)
     }
 
     private fun loop() {
