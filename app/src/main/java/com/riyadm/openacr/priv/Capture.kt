@@ -181,7 +181,7 @@ class Sources(private val ctx: Context) {
  * A running capture. Audio goes into the pipe the app reads. Should the app go away, it goes into a file instead,
  * which the app collects when it is back.
  */
-class Capture(private val sources: Sources, val session: String, private val first: Rung, private val rate: Int, native: Int, private var out: OutputStream?, private val spoolDir: File, private val abandoned: () -> Boolean, private val onEnd: (Capture) -> Unit) {
+class Capture(private val sources: Sources, val session: String, private val first: Rung, private val rate: Int, private var native: Int, private var out: OutputStream?, private val spoolDir: File, private val abandoned: () -> Boolean, private val onEnd: (Capture) -> Unit) {
     private val start = System.nanoTime()
     private val mixer = TimelineMixer(rate, 2, start)
     private val queue = ArrayBlockingQueue<ByteArray>(400)
@@ -204,10 +204,14 @@ class Capture(private val sources: Sources, val session: String, private val fir
     @Synchronized
     fun switch(rung: Rung, native: Int) {
         if (!running) return
+        val before = active?.rung
         active?.stop()
         active = null
-        active = sources.start(rung, rate, native, mixer)
-        report()
+        try { active = sources.start(rung, rate, native, mixer); this.native = native } catch (t: Throwable) {
+            // Better the old method than none while the app looks for another one.
+            if (before != null) runCatching { active = sources.start(before, rate, this.native, mixer) }
+            throw t
+        } finally { report() }
     }
 
     private fun report() { active?.let { offer(Wire.pack(Wire.INFO, it.info().toString().toByteArray())) } }

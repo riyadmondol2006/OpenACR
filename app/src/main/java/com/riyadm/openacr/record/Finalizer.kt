@@ -12,7 +12,7 @@ import java.nio.ByteOrder
 
 /** Builds the finished audio file out of a journal, without re-encoding. */
 object Finalizer {
-    class Result(val durationMs: Long, val packets: Int, val peaks: ByteArray?, val events: List<Pair<Long, JSONObject>>, val rate: Int, val channels: Int)
+    class Result(val durationMs: Long, val packets: Int, /** Packets that could not be used, because nothing says how they are encoded. */ val unread: Int, val peaks: ByteArray?, val events: List<Pair<Long, JSONObject>>, val rate: Int, val channels: Int)
 
     fun build(journal: File, format: Format, target: File): Result {
         val events = ArrayList<Pair<Long, JSONObject>>()
@@ -20,12 +20,13 @@ object Finalizer {
         var writer: PacketWriter? = null
         var fmt: JSONObject? = null
         var packets = 0
+        var unread = 0
         var last = -1L
         var prev = 0L
         try {
             for (r in JournalReader(journal).records()) when (r.type) {
                 JournalWriter.CSD -> if (writer == null) { fmt = r.json(); writer = open(format, fmt, target) }
-                JournalWriter.PACKET -> writer?.let {
+                JournalWriter.PACKET -> if (writer == null) unread++ else writer.let {
                     // Players and the muxer need strictly rising timestamps, also where a call was resumed.
                     val pts = if (r.ptsUs <= last) last + 1 else r.ptsUs
                     it.write(pts, r.data)
@@ -39,7 +40,7 @@ object Finalizer {
         val ch = fmt?.optInt("channels") ?: 1
         val tail = if (last > 0 && prev in 0 until last) last - prev else 0
         val duration = writer?.ms ?: if (last < 0) 0 else (last + tail) / 1000
-        return Result(duration, packets, peaks, events, rate, ch)
+        return Result(duration, packets, unread, peaks, events, rate, ch)
     }
 
     private fun open(format: Format, f: JSONObject, target: File): PacketWriter {

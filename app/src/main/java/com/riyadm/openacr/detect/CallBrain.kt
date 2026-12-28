@@ -133,8 +133,8 @@ class CallBrain(private val scope: CoroutineScope, private val now: () -> Long, 
     // Internet calls
 
     fun onAudioMode(newMode: Int, app: String?, @Suppress("UNUSED_PARAMETER") via: Via) {
+        if (newMode == IN_COMMUNICATION && current?.kind != Kind.VOIP && out.ownMode()) return
         if (newMode == IN_COMMUNICATION && current?.kind == Kind.PHONE) {
-            if (out.ownMode()) return
             // Not a call of the phone itself after all, or one that ended on top of an internet call.
             if (out.phoneCallNow() == false) { pendingPhone?.cancel(); pendingSplit?.cancel(); phone = Phone.IDLE; ringingNumber = null; waitingNumber = null; end() }
         }

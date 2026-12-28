@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.compose.setContent
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
@@ -97,6 +98,12 @@ class MainActivity : FragmentActivity() {
         if (savedInstanceState == null) take(intent)
         setContent {
             OpenAcrTheme {
+                // The icons of the system follow the theme of the app, which can differ from the phone's.
+                val dark = voices.dark
+                LaunchedEffect(dark) {
+                    val scrim = SystemBarStyle.auto(android.graphics.Color.argb(0xe6, 0xFF, 0xFF, 0xFF), android.graphics.Color.argb(0x80, 0x1b, 0x1b, 0x1b)) { dark }
+                    enableEdgeToEdge(SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { dark }, scrim)
+                }
                 val pin by Graph.prefs.pin.state()
                 LaunchedEffect(pin) { if (pin.isEmpty()) window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) else window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) }
                 val onboarded by Graph.prefs.onboarded.state()

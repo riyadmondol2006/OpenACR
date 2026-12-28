@@ -68,6 +68,7 @@ import com.riyadm.openacr.update.Updater
 import com.riyadm.openacr.util.Pref
 import com.riyadm.openacr.widget.HomeWidget
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -446,7 +447,15 @@ fun AboutScreen(back: () -> Unit, go: (String) -> Unit) {
         item {
             Group {
                 Item(stringResource(R.string.t_source_code), "github.com/${BuildConfig.REPO}", onClick = { web("https://github.com/${BuildConfig.REPO}") }); Divide()
-                Item(stringResource(R.string.t_report_a_problem), null, onClick = { web("https://github.com/${BuildConfig.REPO}/issues/new?body=" + Uri.encode("\n\n---\nOpenACR ${BuildConfig.VERSION_NAME}\n${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\nEngine: ${Privileged.method?.id ?: "off"}")) }); Divide()
+                Item(stringResource(R.string.t_report_a_problem), stringResource(R.string.t_opens_github_with_facts_about_the), onClick = {
+                    scope.launch {
+                        // What worked on this phone is the most useful thing to know. It names methods, never people.
+                        val tuning = Graph.db.misc().allTuning().first().joinToString("\n") { "${it.situation}: ${it.rung} +${it.good} -${it.bad}" }
+                        val chip = if (Build.VERSION.SDK_INT >= 31) "${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}" else Build.HARDWARE
+                        val able = (Privileged.state.value as? Privileged.State.Ready)?.abilities
+                        web("https://github.com/${BuildConfig.REPO}/issues/new?body=" + Uri.encode("\n\n---\nOpenACR ${BuildConfig.VERSION_NAME}\n${Build.MANUFACTURER} ${Build.MODEL} ($chip), Android ${Build.VERSION.RELEASE}\nEngine: ${Privileged.method?.id ?: "off"} $able\n$tuning".take(3000)))
+                    }
+                }); Divide()
                 Item(stringResource(R.string.t_share_openacr), null, onClick = { runCatching { ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "https://github.com/${BuildConfig.REPO}"), null)) } }); Divide()
                 Item(stringResource(R.string.t_licences), null, onClick = { go("licences") })
             }

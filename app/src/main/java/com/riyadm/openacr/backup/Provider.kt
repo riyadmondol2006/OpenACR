@@ -48,7 +48,7 @@ class Remote(val id: String, val name: String, val size: Long)
 
 /** A place recordings can be copied to. Used from one background thread. */
 /** Trouble with one recording. The others can still be copied. */
-class FileProblem(message: String) : IOException(message)
+class FileProblem(message: String, val byServer: Boolean = false) : IOException(message)
 
 /** The server is not the one that was set up, or was installed anew. */
 class IdentityChanged : IOException("The server's identity has changed. If you expected that, choose Change sign-in or address and accept the new one.")
@@ -401,7 +401,7 @@ class Email(private val c: JSONObject) : Provider {
         val body = MimeBodyPart().apply { setText(name, "UTF-8") }
         val part = MimeBodyPart().apply { dataHandler = DataHandler(object : FileDataSource(file) { override fun getContentType() = mime }); fileName = javax.mail.internet.MimeUtility.encodeText(name, "UTF-8", null) }
         m.setContent(MimeMultipart().apply { addBodyPart(body); addBodyPart(part) })
-        try { Transport.send(m) } catch (e: SendFailedException) { throw FileProblem(e.message ?: "The mail was refused") }
+        try { Transport.send(m) } catch (e: SendFailedException) { throw FileProblem(e.message ?: "The mail was refused", true) }
         return m.messageID ?: name
     }
     override fun list() = emptyList<Remote>()

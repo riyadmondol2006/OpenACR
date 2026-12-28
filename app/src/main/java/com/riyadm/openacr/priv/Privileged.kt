@@ -148,6 +148,7 @@ object Privileged {
 
     private suspend fun attempt(m: Method): Boolean {
         _state.value = State.Connecting(m)
+        usedNow = m
         val answer = CompletableDeferred<IRecorderDaemon>().also { waiting = it }
         // A daemon that is still running reports by itself shortly after the app's process started.
         val fresh = SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime() < 15_000
@@ -163,7 +164,6 @@ object Privileged {
         if (got == null && !ready) _state.value = State.Failed(m, error ?: "The engine did not answer")
         if (got == null && !ready) return false
         Graph.prefs.engineKnown.value += m.id
-        usedNow = m
         return true
     }
 
@@ -242,6 +242,7 @@ object Privileged {
         Graph.prefs.engineMethod.value = ""
         val d = daemon
         daemon = null
+        usedNow = null
         if (shizukuRunning) runCatching { Shizuku.unbindUserService(shizukuArgs, shizukuConnection, true) }
         runCatching { d?.quit() }
         _state.value = State.Off

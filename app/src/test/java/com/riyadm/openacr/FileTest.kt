@@ -11,8 +11,10 @@ import com.riyadm.openacr.priv.Wire
 import com.riyadm.openacr.record.JournalReader
 import com.riyadm.openacr.record.JournalWriter
 import com.riyadm.openacr.record.Finalizer
+import com.riyadm.openacr.record.Format
 import com.riyadm.openacr.record.Parts
 import com.riyadm.openacr.update.Versions
+import com.riyadm.openacr.util.Http
 import com.riyadm.openacr.util.Secrets
 import org.json.JSONArray
 import org.json.JSONObject
@@ -83,6 +85,22 @@ class FileTest {
         add("b", 10); assertTrue(Parts.holds(f, "b")); assertEquals(14, packets())
         add("b", 10); assertEquals("not twice", 14, packets())
         add("c", 3, dieAfter = 1); add("d", 2); assertEquals("the leftover of another part goes too", 16, packets())
+    }
+
+    @Test fun partWithoutFormatTakesItFromTheNext() {
+        // Killed half a second into the call: only the header made it to the disk.
+        val first = tmp.newFile().also { JournalWriter(it, JSONObject().put("session", "a").put("format", "wav")).close() }
+        val target = tmp.newFile()
+        Parts.add(first, "b") { w -> w.packet(0, ByteBuffer.wrap(ByteArray(3200)), 3200) }
+        Finalizer.build(first, Format.WAV, target).let { assertEquals(0, it.packets); assertEquals("noticed, so it is not thrown away", 1, it.unread) }
+        Parts.add(first, "c") { w -> w.csd(JSONObject().put("mime", "audio/raw").put("rate", 16000).put("channels", 1)); w.packet(100_000, ByteBuffer.wrap(ByteArray(3200)), 3200) }
+        assertEquals(1, Finalizer.build(first, Format.WAV, target).packets)
+    }
+
+    @Test fun serverErrorsAreReadable() {
+        assertEquals("The sign-in was refused (401): 401 Access not authorized", Http.explain(401, "<html> <head><title>401 Access not authorized</title></head><body>x</body></html>"))
+        assertTrue(Http.explain(409, "{\"error_summary\": \"path/insufficient_space/..\", \"error\": {\".tag\": \"path\"}}").contains("insufficient_space"))
+        assertEquals("The storage is full (507)", Http.explain(507, "")); assertTrue(Http.explain(400, "{\"error\":{\"code\":400,\"message\":\"Bad file\"}}").endsWith(": Bad file"))
     }
 
     @Test fun gapsAreFilledWhereFilesHaveNoTimestamps() {

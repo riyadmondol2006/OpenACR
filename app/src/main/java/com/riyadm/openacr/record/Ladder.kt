@@ -16,6 +16,8 @@ class Ladder(private val candidates: List<Rung>, private val phone: Boolean) {
     val scores = LinkedHashMap<Rung, Score>()
     private val hearing = candidates.filter { it.hearsThem }
     private val broken = HashMap<Rung, Int>()
+    /** Methods that wait behind the microphone, because they are not expected to work. */
+    private val late = candidates.dropWhile { it.hearsThem }.filter { it.hearsThem }.toSet()
     /** Where to wait when nobody was heard anywhere: the microphone works there, and the other side may still come. */
     private val home = listOf(Rung.LINE_AND_MIC, Rung.APP_AND_MIC).firstOrNull { it in candidates } ?: candidates.firstOrNull { !it.hearsThem } ?: candidates.first()
 
@@ -38,9 +40,13 @@ class Ladder(private val candidates: List<Rung>, private val phone: Boolean) {
     private var heardMeHere = false
     private var sinceReopen = 0L
     private var reopened = false
+    private var loudAgo = 0L
 
     private fun score(r: Rung = current) = scores.getOrPut(r) { Score() }
-    private fun usable(r: Rung) = (broken[r] ?: 0) < 2
+    private fun usable(r: Rung) = (broken[r] ?: 0) < (if (r in late && (scores[r]?.ms ?: 0) == 0L) 1 else 2)
+    private val known get() = scores.any { it.value.heardThem && it.key.hearsThem }
+    /** Changing the method can cost a syllable, so it waits for a pause in the user's own speech. Not for long while the other person was never heard. */
+    private fun due(passed: Long, limit: Long) = passed >= limit && (loudAgo >= 400 || passed >= limit + if (known) 30_000 else 3_000)
 
     /** @return the method to use from now on when a change is needed; the same one means "open it again" */
     fun observe(me: Block, them: Block, ms: Int, silenced: Boolean, micMuted: Boolean): Rung? {
@@ -48,6 +54,7 @@ class Ladder(private val candidates: List<Rung>, private val phone: Boolean) {
         s.ms += ms
         here += ms
         sinceReopen += ms
+        loudAgo = if (me.peak >= 1000) 0 else loudAgo + ms
         if (meMeter.add(me, ms)) s.meSpeech += ms
         if (themMeter.add(them, ms)) s.themSpeech += ms
         // Some drivers leave a bit or two of noise on a line that is not connected.
@@ -59,19 +66,20 @@ class Ladder(private val candidates: List<Rung>, private val phone: Boolean) {
         if (!current.hearsThem) {
             // Microphone only. Good enough when it hears anything, but worth another look at better ways now and then.
             if (silentMs >= 1500 || both && !micMuted) return next()
-            return if (hearing.any(::usable) && here >= restMs) probeAgain() else null
+            return if (hearing.any(::usable) && due(here, restMs)) probeAgain() else null
         }
         if (heardThemHere) {
             if (current != Rung.LINE_AND_MIC && !heardMeHere && zeroMe >= 6000 && !micMuted && Rung.LINE_AND_MIC in candidates && usable(Rung.LINE_AND_MIC) && Rung.LINE_AND_MIC !in tried) return go(Rung.LINE_AND_MIC)
             // Heard before, silent for long: on hold, muted, or a line that died when the sound moved to a headset.
             // Opening the same method again costs nothing. If that does not help, the others are worth a look.
-            if (zeroThem < 25_000 || sinceReopen < 60_000) return null
+            if (zeroThem < 25_000 || !due(sinceReopen, 60_000)) return null
             sinceReopen = 0
             if (!reopened) { reopened = true; return current }
             reopened = false
+            if (home.hearsThem) restMs = maxOf(restMs, 90_000)
             return probeAgain()
         }
-        if (resting) return if (here >= restMs) probeAgain() else null
+        if (resting) return if (due(here, restMs)) probeAgain() else null
         // During a second look nothing is expected at once, so four seconds of nothing are enough.
         // The network often needs a few seconds before anything is on the line.
         return if (zeroThem >= (if (round > 0) 4000 else if (phone) 8000 else 12_000)) next() else null
@@ -113,7 +121,8 @@ class Ladder(private val candidates: List<Rung>, private val phone: Boolean) {
 
     private fun probeAgain(): Rung? {
         round++
-        restMs = (restMs * 2).coerceAtMost(if (home.hearsThem) 120_000 else 300_000)
+        // Where waiting costs one of the voices, a line that worked before is looked at more often. Otherwise it is left in peace.
+        restMs = (restMs * 2).coerceAtMost(if (home.hearsThem) (if (known) 600_000 else 120_000) else if (known) 45_000 else 300_000)
         resting = false
         tried.clear()
         // Where it is now has had its chance.

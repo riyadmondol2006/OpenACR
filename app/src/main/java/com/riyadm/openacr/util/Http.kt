@@ -27,7 +27,7 @@ object Http {
     fun explain(code: Int, body: String): String {
         val said = if (body.trimStart().startsWith("{")) runCatching {
             val j = JSONObject(body)
-            (j.optJSONObject("error")?.optString("message") ?: j.optString("error_description").ifEmpty { j.optString("error_summary").ifEmpty { j.optString("message") } })
+            (j.optJSONObject("error")?.optString("message")?.ifEmpty { null } ?: j.optString("error_description").ifEmpty { j.optString("error_summary").ifEmpty { j.optString("message") } })
         }.getOrDefault("") else Regex("<title>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(body)?.groupValues?.get(1) ?: body.takeIf { '<' !in it }.orEmpty()
         val known = when (code) { 401 -> "The sign-in was refused"; 403 -> "Access is not allowed"; 404 -> "Nothing was found at this address"; 413 -> "The file is too large for this server"; 429 -> "Too many requests at the moment"; 507 -> "The storage is full"; in 500..599 -> "The server has a problem"; else -> "The server answered with an error" }
         return "$known ($code)" + said.replace(Regex("\\s+"), " ").trim().take(160).let { if (it.isEmpty()) "" else ": $it" }

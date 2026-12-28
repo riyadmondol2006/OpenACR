@@ -281,10 +281,14 @@ class Recorder(private val ctx: Context) {
 
         private fun change(to: Rung?, force: Boolean = false) {
             if (to == null && !force) return
-            val next = to ?: ladder.current
+            var next = to ?: ladder.current
             val old = source
             Log.i(TAG, "now using ${next.id}${ladder.nativeRate.let { if (it > 0) " at $it" else "" }}")
-            if (old is DaemonSource && next.shell && !old.ended && Privileged.ready) try { old.switch(next, ladder.nativeRate); settle(next); return } catch (t: Throwable) { Log.w(TAG, "switch", t) }
+            // The engine goes on with the old method until a new one opened, so nothing is lost meanwhile.
+            if (old is DaemonSource) repeat(Rung.entries.size) {
+                if (!next.shell || old.ended || !Privileged.ready || !running) return@repeat
+                try { old.switch(next, ladder.nativeRate); settle(next); return } catch (t: Throwable) { Log.w(TAG, "switch to ${next.id}: ${t.message}"); next = ladder.failed(t.message ?: "failed") }
+            }
             old?.close()
             source = null
             try { open(next) } catch (_: Throwable) {
@@ -448,7 +452,7 @@ class Recorder(private val ctx: Context) {
             workDir.mkdirs()
             val temp = File(workDir, journal.nameWithoutExtension + "." + format.ext)
             if (workDir.usableSpace < journal.length() + 10_000_000) throw IOException("the phone is full")
-            val res = try { Finalizer.build(journal, format, temp).also { if (tries < 3) verify(temp, format, it) } } catch (t: Throwable) {
+            val res = try { Finalizer.build(journal, format, temp).also { if (tries < 3) { if (it.packets == 0 && it.unread > 0) throw IOException("the sound format is unknown"); verify(temp, format, it) } } } catch (t: Throwable) {
                 temp.delete()
                 if (fallback != null && !facts.has("info")) facts.put("info", fallback.json())
                 runCatching { side.writeText(facts.put("tries", tries + 1).toString()) }
@@ -485,6 +489,8 @@ class Recorder(private val ctx: Context) {
         val shift = (h.optLong("t0") - g.optLong("t0")).coerceAtLeast(0) * 1000
         Parts.add(first, later.nameWithoutExtension) { w ->
             for (r in JournalReader(later).records()) when (r.type) {
+                // The first part may have ended before its encoder said a word.
+                JournalWriter.CSD -> w.csd(r.json())
                 JournalWriter.PACKET -> w.packet(r.ptsUs + shift, ByteBuffer.wrap(r.data), r.data.size)
                 JournalWriter.EVENT -> r.json().let { if (!Parts.isEdge(it)) w.event(r.ptsUs + shift, it) }
             }
@@ -525,7 +531,7 @@ class Recorder(private val ctx: Context) {
     /** Finishes recordings that were cut off by a crash, a killed process or an empty battery. */
     private suspend fun recover(tried: MutableSet<String>) {
         val files = journalDir.listFiles { f -> f.name.endsWith(".oaj") && f.nameWithoutExtension !in busy && f.name !in tried }.orEmpty().sortedBy { it.name }
-        val continued = files.mapNotNull { JournalReader(it).header()?.optString("continues") }.toSet()
+        val continued = files.mapNotNull { JournalReader(it).header()?.optString("continues")?.ifEmpty { null } }.map { id -> if (files.any { it.nameWithoutExtension == id }) id else files.firstOrNull { Parts.holds(it, id) }?.nameWithoutExtension }.toSet()
         for (f in files) if (f.nameWithoutExtension !in continued) runCatching { tried += f.name; finish(join(f), null, null, false) }.onFailure { Log.w(TAG, "recover ${f.name}", it) }
     }
 

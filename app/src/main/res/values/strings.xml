@@ -666,4 +666,9 @@
     <string name="t_accept_the_new_identity">Accept the new identity</string>
     <string name="t_only_if_you_set_up_the">Only if you set up the server again yourself. Otherwise someone else may be answering in its place.</string>
     <string name="t_address">Address</string>
+    <string name="t_wired_headset">Wired headset</string>
+    <string name="t_loudspeaker">Loudspeaker</string>
+    <string name="t_at_the_ear">At the ear</string>
+    <string name="t_without_the_engine_2">without the engine</string>
+    <string name="t_opens_github_with_facts_about_the">Opens GitHub with facts about the phone filled in, nothing about your calls</string>
 </resources>

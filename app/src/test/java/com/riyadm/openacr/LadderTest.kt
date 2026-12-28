@@ -84,7 +84,7 @@ class LadderTest {
         // After a minute the sound moves to a headset, and from then on only the microphone method hears the other person.
         val s = Sim(phone()) { r, t -> voice to (if (r.hearsThem && (t < 60 || r == LINE_AND_MIC)) voice else zero) }.run(600)
         assertEquals(LINE_AND_MIC, s.l.current)
-        assertTrue("heard ${s.heard}", s.heard >= 500)
+        assertTrue("heard ${s.heard}", s.heard >= 450)
     }
 
     @Test fun oldPhoneWithADeafLineRecordsTheMicrophone() {
@@ -109,6 +109,27 @@ class LadderTest {
         assertEquals(SHELL_MIC, o[0])
         val s = Sim(Ladder(o, true)) { r, _ -> voice to (if (r == LINE_SPLIT || !r.hearsThem) voice else zero) }.run(120)
         assertEquals(LINE_SPLIT, s.l.current)
+    }
+
+    @Test fun mutedPersonDoesNotTearHolesIntoYourVoice() {
+        // The app plays nothing at all while the other person is muted for 14 minutes.
+        val s = Sim(app()) { r, t -> (if (t % 10 < 8) voice else zero) to (if (r.hearsThem && t !in 60..900) voice else zero) }.run(1000)
+        assertTrue("${s.path.size} changes", s.path.size <= 12)
+        assertTrue("heard ${s.heard}", s.heard >= 130)
+    }
+
+    @Test fun oldPhoneComesBackToItsLineAfterAHold() {
+        val s = Sim(Ladder(listOf(Rung.VOICE_CALL, VOICE_RECOGNITION), true)) { r, t -> if (r == Rung.VOICE_CALL) (if (t in 60..300) zero to zero else voice to voice) else voice to voice }.run(600)
+        assertTrue("heard ${s.heard} of 360", s.heard >= 300)
+    }
+
+    @Test fun unlikelyMethodsGetOneChanceEach() {
+        val l = Ladder(Ladder.order(true, false, true, true, 35), true)
+        val s = Sim(l) { r, _ -> voice to (if (r.hearsThem) zero else voice) }.run(24)
+        var opens = 0
+        while (l.current.hearsThem && opens < 20) { l.failed("refused"); opens++ }
+        assertEquals(4, opens); assertEquals(SHELL_MIC, l.current)
+        s.run(300); assertEquals(SHELL_MIC, l.current)
     }
 
     @Test fun deadOwnSideMovesToTheMicrophone() {

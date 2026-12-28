@@ -108,6 +108,7 @@ class Backups(private val ctx: Context) {
         val total = dao.pendingCount(t.id, t.starredOnly)
         var trouble: String? = null
         var failed = 0
+        var refused = 0
         try {
             stoppable(open(t)) { p ->
                 var at = 0L
@@ -119,12 +120,13 @@ class Backups(private val ctx: Context) {
                         at = r.startedAt; id = r.id
                         Progress(t.title, done + failed, maxOf(total, done + failed + 1)).let { progress.value = it; onStep(it) }
                         // A missing or refused file must not hold up all the others.
-                        try { dao.save(Upload(r.id, t.id, send(p, r, t, pass), System.currentTimeMillis())); copied += r.id; done++ } catch (e: FileProblem) { trouble = e.message; failed++ }
+                        try { dao.save(Upload(r.id, t.id, send(p, r, t, pass), System.currentTimeMillis())); copied += r.id; done++ } catch (e: FileProblem) { trouble = e.message; failed++; if (e.byServer) refused++ }
                     }
                 }
             }
         } catch (e: CancellationException) { throw e } catch (e: Exception) { coroutineContext.ensureActive(); return Report(e.message ?: e.javaClass.simpleName, true) }
-        return Report(trouble?.let { if (failed > 1) "$it (+${failed - 1})" else it })
+        // A place that takes nothing at all is out of order, whatever it says about each file.
+        return Report(trouble?.let { if (failed > 1) "$it (+${failed - 1})" else it }, refused >= 3 && done == 0)
     }
 
     private fun send(p: Provider, r: Recording, t: Target, pass: String?): String {
@@ -135,7 +137,7 @@ class Backups(private val ctx: Context) {
             } catch (_: java.io.FileNotFoundException) { throw FileProblem(ctx.getString(R.string.file_missing, r.fileName)) } catch (e: SecurityException) { throw FileProblem("${r.fileName}: ${e.message}") }
             val folder = if (t.byDate) SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(Date(r.startedAt)) else null
             return try { p.upload(temp, remoteName(r) + if (pass != null) ".enc" else "", if (pass != null) "application/octet-stream" else r.mime, folder) }
-            catch (e: Http.Failed) { if (e.code == 400 || e.code == 413 || e.code == 415 || e.code == 422) throw FileProblem("${r.fileName}: ${e.message}") else throw e }
+            catch (e: Http.Failed) { if (e.code == 400 || e.code == 413 || e.code == 415 || e.code == 422) throw FileProblem("${r.fileName}: ${e.message}", true) else throw e }
         } finally { temp.delete() }
     }
 
@@ -212,6 +214,12 @@ class Backups(private val ctx: Context) {
 
     /** Changes the address or the sign-in. Another server or account has none of the copies yet. */
     suspend fun change(t: Target, config: JSONObject) {
+        // A run that is still copying to the old place would write down its copies as if they were at the new one.
+        cancel()
+        one.withLock { replace(t, config) }
+    }
+
+    private suspend fun replace(t: Target, config: JSONObject) {
         val old = config(t)
         if (listOf("url", "host", "port", "user", "path", "to", "account").any { old.optString(it) != config.optString(it) }) Graph.db.misc().forgetUploads(t.id)
         save(t.copy(lastError = null), config)
