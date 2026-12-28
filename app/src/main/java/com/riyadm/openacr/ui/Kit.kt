@@ -1,6 +1,8 @@
 package com.riyadm.openacr.ui
 
 import com.riyadm.openacr.R
+import androidx.compose.material3.TopAppBar
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import android.graphics.BitmapFactory
 import androidx.compose.animation.animateColorAsState
@@ -128,11 +130,19 @@ fun Page(title: String, back: (() -> Unit)?, actions: @Composable RowScope.() ->
     Scaffold(
         Modifier.nestedScroll(bar.nestedScrollConnection),
         topBar = {
-            LargeTopAppBar(
-                title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) }, actions = actions, scrollBehavior = bar,
-                navigationIcon = { if (back != null) IconButton(back) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.t_back)) } },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background, scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer),
-            )
+            val conf = LocalConfiguration.current
+            val roomy = conf.screenWidthDp.dp > ReadableWidth
+            val ground = MaterialTheme.colorScheme.background
+            val name = @Composable { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            val up = @Composable { if (back != null) IconButton(back) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.t_back)) } }
+            val colors = TopAppBarDefaults.topAppBarColors(containerColor = ground, scrolledContainerColor = if (roomy) ground else MaterialTheme.colorScheme.surfaceContainer)
+            // Above the content also where that is narrower than the screen.
+            Box(Modifier.fillMaxWidth().background(ground), Alignment.TopCenter) {
+                val within = Modifier.widthIn(max = ReadableWidth)
+                // A phone on its side has no room for a large title.
+                if (conf.screenHeightDp < 480) TopAppBar(name, within, up, actions, scrollBehavior = bar, colors = colors)
+                else LargeTopAppBar(name, within, up, actions, expandedHeight = if (back == null) 116.dp else TopAppBarDefaults.LargeAppBarExpandedHeight, scrollBehavior = bar, colors = colors)
+            }
         },
         snackbarHost = { SnackbarHost(LocalSnack.current) }, containerColor = MaterialTheme.colorScheme.background,
     ) { pad ->

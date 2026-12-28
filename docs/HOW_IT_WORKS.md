@@ -53,3 +53,29 @@ checked against the app's user id.
 | Voice recognition source | your side, theirs faint | your side, theirs faint | accessibility service |
 
 Phone makers change audio drivers, so no app can promise every method on every model. That is why OpenACR tries, checks and tells.
+
+## Without the engine
+
+OpenACR also works with nothing but its accessibility service, the way Cube ACR does without its helper. It then hears calls through the microphone: your
+own voice well, the other person only as far as the microphone picks them up. A loudspeaker helps (*Settings › Sound*). On Android 8 and 9 the phone
+line itself is tried first, because some phones still allow it.
+
+If the engine cannot be started one way, OpenACR tries the other ways that were set up before. If none works at the start of a call, it records through the
+microphone at once and changes over as soon as the engine is there, in the same recording.
+
+## Nothing phones
+
+We found no single published cause for call recorders failing on Nothing and CMF phones, and had none to test on. What reports of phones with the same
+chips describe is a phone line that delivers pure silence in mono, or only at one sample rate, and downlink sound that is missing on some MediaTek
+models. OpenACR therefore also opens the line in stereo and at other rates, treats a nearly silent line as dead, and falls back to downlink plus
+microphone while the call is running. On these phones, set the battery use of OpenACR to *Unrestricted*, and do not run the phone's own call recorder at
+the same time. Reports from owners are welcome.
+
+## Known limits
+
+- After a restart, nothing is recorded until the phone was unlocked once. Android keeps app storage encrypted until then.
+- On Android 11 and later the paired engine needs Wi-Fi once after each restart. Any network will do, also one without internet. Until then the
+  accessibility service records.
+- Android 8 to 10 has no wireless debugging on the phone itself. There the engine needs root, or Shizuku started from a computer.
+- Two calls in apps that follow each other within a second and a half become one recording.
+- Banking or "advanced protection" modes that forbid accessibility services or debugging also forbid recording.

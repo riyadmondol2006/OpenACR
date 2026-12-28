@@ -1,6 +1,8 @@
 package com.riyadm.openacr.ui
 
 import com.riyadm.openacr.R
+import android.view.ViewGroup
+import android.os.Build
 import androidx.compose.ui.res.stringResource
 import android.content.Intent
 import android.os.Bundle
@@ -63,6 +65,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -109,6 +113,8 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+        // Before Android 9 the first field on a screen gets the focus, and the keyboard would open every time.
+        if (Build.VERSION.SDK_INT < 28) findViewById<ViewGroup>(android.R.id.content).run { isFocusableInTouchMode = true; descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS; requestFocus() }
     }
 
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); take(intent) }
@@ -156,10 +162,13 @@ private fun Tab.label() = when (this) { Tab.LIBRARY -> stringResource(R.string.t
 private val Tab.icon get() = when (this) { Tab.LIBRARY -> Icons.AutoMirrored.Rounded.List; Tab.PEOPLE -> Icons.Rounded.Group; Tab.HEALTH -> Icons.Rounded.MonitorHeart; Tab.SETTINGS -> Icons.Rounded.Settings }
 
 @Composable
+private fun TabLabel(t: Tab) = Text(t.label(), maxLines = 1, softWrap = false, autoSize = TextAutoSize.StepBased(8.sp, MaterialTheme.typography.labelMedium.fontSize, 0.5.sp))
+
+@Composable
 private fun TabIcon(t: Tab) {
     val checks by Graph.keeper.checks.collectAsStateWithLifecycle()
     val bad = t == Tab.HEALTH && checks.any { it.level == Keeper.Level.PROBLEM }
-    BadgedBox({ if (bad) Badge() }) { Icon(t.icon, null) }
+    BadgedBox({ if (bad) Badge() }) { Icon(t.icon, t.label()) }
 }
 
 @Composable
@@ -167,7 +176,9 @@ private fun Main(route: String?, taken: () -> Unit) {
     val nav = rememberNavController()
     val snack = remember { SnackbarHostState() }
     val conf = LocalConfiguration.current
-    val wide = conf.screenWidthDp >= 600
+    // Also on phones lying on their side, where a bar at the bottom would take too much height.
+    val flat = conf.screenHeightDp < 480 && conf.screenWidthDp > conf.screenHeightDp
+    val wide = conf.screenWidthDp >= 600 || flat
     val twoPane = conf.screenWidthDp >= 840
     var picked by rememberSaveable { mutableLongStateOf(0L) }
     val at by nav.currentBackStackEntryAsState()
@@ -195,7 +206,7 @@ private fun Main(route: String?, taken: () -> Unit) {
             val rail = wide && (tab != null || twoPane)
             if (wide) AnimatedVisibility(rail) {
                 NavigationRail(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-                    for (t in Tab.entries) NavigationRailItem(tab == t, { nav.top(t) }, { TabIcon(t) }, label = { Text(t.label()) })
+                    for (t in Tab.entries) NavigationRailItem(tab == t, { nav.top(t) }, { TabIcon(t) }, label = if (flat) null else ({ TabLabel(t) }))
                 }
             }
             Column(Modifier.weight(1f)) {
@@ -204,7 +215,7 @@ private fun Main(route: String?, taken: () -> Unit) {
                 Box(Modifier.weight(1f).let { if (bar) it.consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)) else if (rail) it.consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Start)) else it }) { Screens(nav, twoPane, picked, ::openRecording) { picked = 0 } }
                 if (!wide) AnimatedVisibility(tab != null, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
                     NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-                        for (t in Tab.entries) NavigationBarItem(tab == t, { nav.top(t) }, { TabIcon(t) }, label = { Text(t.label(), maxLines = 1) })
+                        for (t in Tab.entries) NavigationBarItem(tab == t, { nav.top(t) }, { TabIcon(t) }, label = { TabLabel(t) })
                     }
                 }
             }

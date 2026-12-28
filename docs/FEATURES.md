@@ -8,7 +8,7 @@ code, text or artwork of the original.
 | Cube ACR | OpenACR |
 |---|---|
 | Records phone calls | Yes, both sides when the engine is on |
-| Records WhatsApp, Telegram, Signal, Viber, Messenger, LINE, WeChat, Zoom, Meet, Slack and others | All 32 of its apps plus more than 60 others, and any app that shows a call notification |
+| Records WhatsApp, Telegram, Signal, Viber, Messenger, LINE, WeChat, Zoom, Meet, Slack and others | All 32 of its apps plus more than 50 others, and any app that shows a call notification |
 | Separate Helper app | Not needed, everything is in one app |
 | ADB call-line recording (Helper) | Built in, also for calls in apps |
 | Dictaphone | Voice notes: button, home screen widget, app shortcut |
@@ -34,7 +34,7 @@ code, text or artwork of the original.
 | Automatic cleanup, short calls, total size | Yes, plus a size limit |
 | PIN lock | PIN with fingerprint or face, and growing pauses after wrong tries |
 | Dark theme | Light, dark, black, wallpaper colours |
-| Help for power management on Xiaomi, Huawei, Meizu | *Health*, for 14 makers |
+| Help for power management on Xiaomi, Huawei, Meizu | *Health*, for a dozen makers |
 | Transcribing (sends you to another paid app) | On the phone, offline, with speaker names |
 | Premium, ads, trackers | None. Everything is free |
 
