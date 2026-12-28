@@ -72,8 +72,8 @@
     <string name="no_space">There is not enough free space.</string>
     <string name="no_model">Choose a speech model first.</string>
     <string name="transcribing">Writing down recordings</string>
-    <string name="auto_on">Recording calls automatically</string>
-    <string name="auto_off">Automatic recording is off</string>
+    <string name="auto_on">Records calls</string>
+    <string name="auto_off">Automatic: off</string>
     <string name="tile_auto">Record calls</string>
     <string name="tile_start">Record this call</string>
     <string name="tile_stop">Stop recording</string>
