@@ -176,13 +176,16 @@ private fun Main(route: String?, taken: () -> Unit) {
     fun openRecording(id: Long) { if (twoPane && here == Tab.LIBRARY.route) picked = id else nav.navigate("recording/$id") { launchSingleTop = true } }
 
     LaunchedEffect(route) {
+        if (route == null) return@LaunchedEffect
+        fun recording(id: Long) { if (twoPane) picked = id else nav.navigate("recording/$id") { launchSingleTop = true } }
+        // Whatever was open before must not hide behind a tab.
+        nav.popBackStack(Tab.LIBRARY.route, false)
         when (route) {
-            null -> return@LaunchedEffect
-            "dictate" -> { nav.top(Tab.LIBRARY); Graph.director.dictate() }
-            "playing" -> Graph.player.state.value.id.takeIf { it > 0 }?.let { openRecording(it) }
+            "dictate" -> Graph.director.dictate()
+            "playing" -> Graph.player.state.value.id.takeIf { it > 0 }?.let(::recording)
             "health" -> nav.top(Tab.HEALTH)
             "settings" -> nav.top(Tab.SETTINGS)
-            else -> if (route.startsWith("recording/")) openRecording(route.substringAfter('/').toLong()) else nav.navigate(route) { launchSingleTop = true }
+            else -> if (route.startsWith("recording/")) recording(route.substringAfter('/').toLong()) else { nav.top(Tab.SETTINGS); nav.navigate(route) { launchSingleTop = true } }
         }
         taken()
     }

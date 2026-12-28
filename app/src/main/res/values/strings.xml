@@ -93,7 +93,6 @@
     <string name="t_your_backups">Your backups</string>
     <string name="t_problem_x">Problem: %1$s</string>
     <string name="t_paused">Paused</string>
-    <string name="t_x_recordings_copied">%1$d recordings copied</string>
     <string name="t_back_up_now">Back up now</string>
     <string name="t_add_a_backup">Add a backup</string>
     <string name="t_a_memory_card_a_usb_stick">A memory card, a USB stick, or a folder another app keeps in sync</string>
@@ -114,7 +113,6 @@
     <string name="t_after_a_recording_is_at_every">After a recording is at every backup that copies everything, it moves to the trash and is deleted when the trash is emptied.</string>
     <string name="t_remove">Remove</string>
     <string name="t_done_you_can_go_back_to">Done. You can go back to OpenACR.</string>
-    <string name="t_address_for_example_https_cloud_example">Address, for example https://cloud.example.org/remote.php/dav/files/me</string>
     <string name="t_user_name">User name</string>
     <string name="t_password_or_app_password">Password or app password</string>
     <string name="t_server">Server</string>
@@ -220,7 +218,6 @@
     <string name="t_phone_line_and_microphone">Phone line and microphone</string>
     <string name="t_phone_line_mixed">Phone line, mixed</string>
     <string name="t_app_sound_and_microphone">App sound and microphone</string>
-    <string name="t_app_sound_and_raw_microphone">App sound and raw microphone</string>
     <string name="t_microphone_through_the_engine">Microphone through the engine</string>
     <string name="t_microphone_voice_recognition">Microphone, voice recognition</string>
     <string name="t_microphone_voice_communication">Microphone, voice communication</string>
@@ -407,8 +404,6 @@
     <string name="t_name_or_number">Name or number</string>
     <string name="t_rules_for_callers">Rules for callers</string>
     <string name="t_always_never_or_star_person_by">Always, never or star, person by person</string>
-    <string name="t_x_people_have_their_own_rule">%1$d people have their own rule</string>
-    <string name="t_x_recordings_x">%1$d recordings · %2$s</string>
     <string name="t_never_recorded">Never recorded</string>
     <string name="t_nobody_here_yet">Nobody here yet</string>
     <string name="t_everyone_you_have_a_recording_with">Everyone you have a recording with shows up here.</string>
@@ -575,7 +570,6 @@
         <item quantity="one">Settings and details of %1$d recording restored</item>
         <item quantity="other">Settings and details of %1$d recordings restored</item>
     </plurals>
-    <string name="t_x_recordings">%1$d recordings</string>
     <string name="t_where_recordings_go">Where recordings go</string>
     <string name="t_folder">Folder</string>
     <string name="t_use_the_standard_folder">Use the standard folder</string>
@@ -671,4 +665,5 @@
     <string name="t_turn_it_on">Turn it on</string>
     <string name="t_accept_the_new_identity">Accept the new identity</string>
     <string name="t_only_if_you_set_up_the">Only if you set up the server again yourself. Otherwise someone else may be answering in its place.</string>
+    <string name="t_address">Address</string>
 </resources>

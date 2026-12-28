@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -201,7 +202,7 @@ fun Slide(title: String, value: Float, range: ClosedFloatingPointRange<Float>, s
     Column(Modifier.fillMaxWidth().padding(18.dp, 11.dp)) {
         Row { Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium); Text(label(v), style = MaterialTheme.typography.titleSmall.mono, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         if (text != null) Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Slider(v, { v = it }, onValueChangeFinished = { change(v) }, valueRange = range, steps = steps)
+        Slider(v, { v = it }, Modifier.systemGestureExclusion(), onValueChangeFinished = { change(v) }, valueRange = range, steps = steps)
     }
 }
 
@@ -301,7 +302,7 @@ fun Waveform(peaks: ByteArray?, channels: Int, split: Boolean, progress: Float, 
 
 /** Two bars that move with both voices while recording. */
 @Composable
-fun LiveLevels(modifier: Modifier = Modifier) {
+fun LiveLevels(modifier: Modifier = Modifier, both: Boolean = true) {
     val l by Graph.recorder.levels.collectAsStateWithLifecycle()
     val a by animateFloatAsState(l.first, spring(stiffness = 900f), label = "you")
     val b by animateFloatAsState(l.second, spring(stiffness = 900f), label = "them")
@@ -309,8 +310,8 @@ fun LiveLevels(modifier: Modifier = Modifier) {
     Canvas(modifier) {
         val h = size.height * 0.32f
         val back = Color.White.copy(alpha = 0.16f)
-        for ((i, x) in listOf(a to v.you, b to v.them).withIndex()) {
-            val y = i * (size.height - h)
+        for ((i, x) in listOf(a to v.you, b to v.them).take(if (both) 2 else 1).withIndex()) {
+            val y = if (both) i * (size.height - h) else (size.height - h) / 2
             drawRoundRect(back, Offset(0f, y), Size(size.width, h), CornerRadius(h / 2))
             drawRoundRect(x.second, Offset(0f, y), Size(max(h, size.width * x.first), h), CornerRadius(h / 2))
         }

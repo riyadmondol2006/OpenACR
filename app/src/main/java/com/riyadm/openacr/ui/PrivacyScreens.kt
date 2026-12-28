@@ -43,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.activity.compose.LocalActivity
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -67,7 +68,7 @@ private fun biometricReady(ctx: android.content.Context) = BiometricManager.from
 @Composable
 fun LockScreen() {
     val p = Graph.prefs
-    val act = LocalContext.current as FragmentActivity
+    val act = LocalActivity.current as FragmentActivity
     val scope = rememberCoroutineScope()
     val tick = LocalHapticFeedback.current
     var typed by remember { mutableStateOf("") }

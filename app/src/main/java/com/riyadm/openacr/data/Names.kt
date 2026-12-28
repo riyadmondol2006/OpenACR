@@ -54,15 +54,17 @@ object Names {
         }
         ours.matchEntire(base)?.let { m ->
             val (date, time, dir, who) = m.destructured
+            // Backups put the date in front of names that do not begin with it.
+            if (dir.isEmpty() && cube.matches(who)) return parse(who)
             val at = runCatching { SimpleDateFormat("yyyy-MM-dd HH-mm-ss", Locale.ROOT).parse("$date $time")?.time }.getOrNull()
             return Parsed(Kind.PHONE, null, at, when (dir) { "in" -> Direction.IN; "out" -> Direction.OUT; else -> Direction.UNKNOWN }, who.ifBlank { null })
         }
         return Parsed(Kind.PHONE, null, null, Direction.UNKNOWN, base.ifBlank { null })
     }
 
-    /** Splits "Anna +49 170 1234567" into a name and a number. */
+    /** Splits "Anna +49 170 1234567" or "Anna (+491701234567)" into a name and a number. */
     fun nameAndNumber(who: String?): Pair<String?, String?> {
-        val w = who?.trim().orEmpty()
+        val w = who?.trim().orEmpty().replace(Regex("\\((\\+?\\d[\\d \\-]{4,})\\)$"), "$1")
         val m = Regex("(?:^|\\s)([+_]?[\\d][\\d ()\\-]{4,})$").find(w) ?: return (w.ifBlank { null }) to null
         return w.substring(0, m.range.first).trim().ifBlank { null } to m.groupValues[1].replace('_', '+').trim()
     }

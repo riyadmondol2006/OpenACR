@@ -195,6 +195,7 @@ class Player(private val ctx: Context) : SensorEventListener {
 }
 
 /** Shows the media controls while playing in the background. */
+@OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
     override fun onCreate() { super.onCreate(); Graph.player.session?.let { addSession(it) } ?: stopSelf() }
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = if (controllerInfo.isTrusted || controllerInfo.packageName == packageName) Graph.player.session else null

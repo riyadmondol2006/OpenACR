@@ -97,7 +97,7 @@ fun BackupScreen(back: () -> Unit) {
                     targets.forEachIndexed { i, t ->
                         if (i > 0) Divide()
                         val n by remember(t.id) { Graph.db.misc().uploaded(t.id) }.collectAsStateWithLifecycle(0)
-                        Item(t.title, t.lastError?.let { stringResource(R.string.t_problem_x, it) } ?: if (!t.enabled) stringResource(R.string.t_paused) else pluralStringResource(R.plurals.copied, n, n), icon(Type.of(t.type)), if (t.lastError != null) voices.warn else voices.good, onClick = { edit = t.id })
+                        Item(t.title, t.lastError?.let { stringResource(R.string.t_problem_x, it) } ?: "${Type.of(t.type).title} · " + if (!t.enabled) stringResource(R.string.t_paused) else pluralStringResource(R.plurals.copied, n, n), icon(Type.of(t.type)), if (t.lastError != null) voices.warn else voices.good, onClick = { edit = t.id })
                     }
                 }
             }
@@ -130,7 +130,7 @@ fun BackupScreen(back: () -> Unit) {
 /** What was typed into a form so far, without passwords. */
 private val OPEN_FIELDS = listSaver<SnapshotStateMap<String, String>, String>({ m -> m.filterKeys { it !in setOf("password", "key", "clientSecret") }.flatMap { listOf(it.key, it.value) } }) { l -> mutableStateMapOf<String, String>().apply { l.chunked(2).forEach { put(it[0], it[1]) } } }
 
-private class Field(val key: String, val label: String, val secret: Boolean = false, val number: Boolean = false, val start: String = "", val lines: Int = 1)
+private class Field(val key: String, val label: String, val secret: Boolean = false, val number: Boolean = false, val start: String = "", val lines: Int = 1, val hint: String? = null)
 
 @Composable
 private fun TargetSheet(t: Type, old: JSONObject?, close: () -> Unit, save: suspend (String, JSONObject) -> Unit) {
@@ -147,7 +147,7 @@ private fun TargetSheet(t: Type, old: JSONObject?, close: () -> Unit, save: susp
     val built = remember { OAuth.of(t, JSONObject())?.clientId?.isNotBlank() == true }
     val done = stringResource(R.string.t_done_you_can_go_back_to)
     val fields = when (t) {
-        Type.WEBDAV -> listOf(Field("url", stringResource(R.string.t_address_for_example_https_cloud_example)), Field("user", stringResource(R.string.t_user_name)), Field("password", stringResource(R.string.t_password_or_app_password), secret = true))
+        Type.WEBDAV -> listOf(Field("url", stringResource(R.string.t_address), hint = "https://cloud.example.org/remote.php/dav/files/me"), Field("user", stringResource(R.string.t_user_name)), Field("password", stringResource(R.string.t_password_or_app_password), secret = true))
         Type.FTP -> listOf(Field("host", stringResource(R.string.t_server)), Field("port", stringResource(R.string.t_port), number = true, start = "21"), Field("user", stringResource(R.string.t_user_name)), Field("password", stringResource(R.string.t_password), secret = true), Field("path", stringResource(R.string.t_folder_on_the_server_optional)))
         Type.SFTP -> listOf(Field("host", stringResource(R.string.t_server)), Field("port", stringResource(R.string.t_port), number = true, start = "22"), Field("user", stringResource(R.string.t_user_name)), Field("password", stringResource(R.string.t_password_or_passphrase_of_the_key), secret = true), Field("key", stringResource(R.string.t_private_key_optional), lines = 3), Field("path", stringResource(R.string.t_folder_on_the_server_optional)))
         Type.EMAIL -> listOf(Field("host", stringResource(R.string.t_outgoing_mail_server), start = "smtp.gmail.com"), Field("port", stringResource(R.string.t_port), number = true, start = "465"), Field("user", stringResource(R.string.t_email_address)), Field("password", stringResource(R.string.t_app_password), secret = true), Field("to", stringResource(R.string.t_send_to_empty_to_yourself)))
@@ -164,7 +164,7 @@ private fun TargetSheet(t: Type, old: JSONObject?, close: () -> Unit, save: susp
                 Choose(stringResource(R.string.t_mail_service), v["host"] ?: "smtp.gmail.com", presets.map { it.second to it.first }, stringResource(R.string.t_other)) { v["host"] = it; v["port"] = if (it in setOf("smtp-mail.outlook.com", "smtp.mail.me.com")) "587" else "465" }
                 Text(stringResource(R.string.t_most_services_want_an_app_password), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            for (f in fields) OutlinedTextField(v[f.key] ?: f.start, { v[f.key] = it }, Modifier.fillMaxWidth(), label = { Text(f.label) }, singleLine = f.lines == 1, minLines = f.lines, maxLines = f.lines.coerceAtLeast(1) + 2, visualTransformation = if (f.secret) PasswordVisualTransformation() else VisualTransformation.None, keyboardOptions = KeyboardOptions(keyboardType = if (f.number) KeyboardType.Number else if (f.secret) KeyboardType.Password else KeyboardType.Uri))
+            for (f in fields) OutlinedTextField(v[f.key] ?: f.start, { v[f.key] = it }, Modifier.fillMaxWidth(), label = { Text(f.label) }, supportingText = f.hint?.let { { Text(it) } }, singleLine = f.lines == 1, minLines = f.lines, maxLines = f.lines.coerceAtLeast(1) + 2, visualTransformation = if (f.secret) PasswordVisualTransformation() else VisualTransformation.None, keyboardOptions = KeyboardOptions(keyboardType = if (f.number) KeyboardType.Number else if (f.secret) KeyboardType.Password else KeyboardType.Uri))
             if (t == Type.FTP) Toggle(stringResource(R.string.t_encrypted_connection_ftps), if (tls) null else stringResource(R.string.t_without_it_your_password_and_recordings), tls) { tls = it }
             if (t == Type.WEBDAV && v["url"].orEmpty().startsWith("http://", true)) Text(stringResource(R.string.t_this_address_is_not_encrypted_only), color = voices.warn, style = MaterialTheme.typography.bodyMedium)
             error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }

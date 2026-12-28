@@ -398,7 +398,7 @@ private fun LiveCard() {
                         Text(info?.let { title(ctx, it.kind, it.name, it.number, it.appPackage) }.orEmpty(), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     Spacer(Modifier.height(10.dp))
-                    if (live != null) LiveLevels(Modifier.fillMaxWidth(0.92f).height(16.dp)) else Text(stringResource(R.string.t_this_call_is_not_being_recorded), style = MaterialTheme.typography.bodyMedium, color = Color(0xFFA6A8B2))
+                    if (live != null) LiveLevels(Modifier.fillMaxWidth(0.92f).height(16.dp), info?.kind != Kind.MIC) else Text(stringResource(R.string.t_this_call_is_not_being_recorded), style = MaterialTheme.typography.bodyMedium, color = Color(0xFFA6A8B2))
                 }
                 live?.let { l ->
                     val t by produceState(0L, l.since) { while (true) { value = android.os.SystemClock.elapsedRealtime() - l.since; delay(500) } }

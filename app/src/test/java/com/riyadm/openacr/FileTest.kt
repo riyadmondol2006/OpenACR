@@ -122,6 +122,15 @@ class FileTest {
         assertEquals(1767225600000, p.at); assertEquals(Direction.IN, p.direction); assertEquals("Anna" to "+49 170 1234567", Names.nameAndNumber(p.who))
     }
 
+    @Test fun restoredCubeNamesKeepTheirMeaning() = Names.parse("2026-12-25 14-22-33 whatsapp_20261225-142233_Ben").let { assertEquals(Kind.VOIP, it.kind); assertEquals("Ben", it.who); assertEquals("com.whatsapp", it.app) }
+
+    @Test fun namesAndNumbersAreToldApart() {
+        assertEquals("Ben" to "+4915112345678", Names.nameAndNumber("Ben (+4915112345678)"))
+        assertEquals("Ben" to "+49 151 1234567", Names.nameAndNumber("Ben +49 151 1234567"))
+        assertEquals("Ben (work)" to null, Names.nameAndNumber("Ben (work)")); assertEquals(null to "0151 1234567", Names.nameAndNumber("0151 1234567"))
+        assertEquals("digits of other scripts", Names.key("0123456789"), Names.key("০১২৩৪৫৬৭৮৯"))
+    }
+
     @Test fun cubeNamesAreUnderstood() {
         Names.parse("phone_20240131-235959__49170_1234567").let { assertEquals(Kind.PHONE, it.kind); assertNotNull(it.at) }
         Names.parse("whatsapp_20240131-120000_Anna").let { assertEquals(Kind.VOIP, it.kind); assertEquals("com.whatsapp", it.app); assertEquals("Anna", it.who) }

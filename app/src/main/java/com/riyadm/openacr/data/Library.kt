@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -15,11 +16,13 @@ import androidx.room.withTransaction
 import com.riyadm.openacr.Graph
 import com.riyadm.openacr.detect.CallInfo
 import com.riyadm.openacr.detect.VoipApps
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -164,6 +167,10 @@ class Library(private val ctx: Context) {
 
     /** Looks for recordings of an earlier installation in the standard folder. */
     suspend fun rescan(progress: (Int, Int) -> Unit = { _, _ -> }): Int = withContext(Dispatchers.IO) {
+        // Android only shows an app the files it has catalogued. Some that were copied here by a computer are not yet.
+        val listed = CompletableDeferred<Unit>()
+        MediaScannerConnection.scanFile(ctx, arrayOf(store.standard.path), null) { _, _ -> listed.complete(Unit) }
+        withTimeoutOrNull(15_000) { listed.await() }
         val files = store.standard.listFiles { f -> f.isFile && f.extension.lowercase() in audio }.orEmpty()
         add(files.map { Found(it.toUri().toString(), it.name, it.length(), it.lastModified()) }, progress) { null }
     }

@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -309,7 +310,7 @@ private fun SidesSheet(r: Recording, close: () -> Unit) = ModalBottomSheet(close
         Spacer(Modifier.height(16.dp))
         for ((label, v, set) in listOf(Triple(stringResource(R.string.t_you), me) { x: Float -> me = x; m.me = x }, Triple(stringResource(R.string.t_them), them) { x: Float -> them = x; m.them = x })) {
             Row { Text(label, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium); Text("${(v * 100).toInt()} %", style = MaterialTheme.typography.labelLarge.mono) }
-            Slider(v, set, valueRange = 0f..4f)
+            Slider(v, set, Modifier.systemGestureExclusion(), valueRange = 0f..4f)
         }
         Toggle(stringResource(R.string.t_one_voice_per_ear), stringResource(R.string.t_with_headphones_you_on_the_left), sep) { sep = it; m.separate = it }
     }
@@ -423,7 +424,7 @@ private fun ExportSheet(r: Recording, share: Boolean, close: () -> Unit) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(24.dp, 0.dp, 24.dp, 24.dp).navigationBarsPadding(), Arrangement.spacedBy(12.dp)) {
             Text(if (share) stringResource(R.string.t_share) else stringResource(R.string.t_cut_or_convert), style = MaterialTheme.typography.titleLarge)
             Row { Text(duration(range.start.toLong()), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge.mono); Text(duration(range.endInclusive.toLong()), style = MaterialTheme.typography.labelLarge.mono) }
-            RangeSlider(range, { range = it }, valueRange = 0f..r.durationMs.toFloat().coerceAtLeast(1f))
+            RangeSlider(range, { range = it }, Modifier.systemGestureExclusion(), valueRange = 0f..r.durationMs.toFloat().coerceAtLeast(1f))
             Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
                 FilterChip(format == null, { format = null }, { Text(stringResource(R.string.t_same_format)) })
                 for (f in listOf(Format.M4A, Format.OPUS, Format.WAV, Format.FLAC, Format.AMR).filter { it in Format.supported }) FilterChip(format == f, { format = f }, { Text(f.ext.uppercase()) })
