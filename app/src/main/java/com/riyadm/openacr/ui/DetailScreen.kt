@@ -374,7 +374,7 @@ private fun Facts(r: Recording) {
 
 @Composable
 fun rungName(r: Rung) = when (r) {
-    Rung.LINE_SPLIT -> stringResource(R.string.t_phone_line_both_sides_apart); Rung.LINE_AND_MIC -> stringResource(R.string.t_phone_line_and_microphone); Rung.LINE_MIX -> stringResource(R.string.t_phone_line_mixed); Rung.LINE_STEREO -> stringResource(R.string.t_phone_line_opened_in_stereo)
+    Rung.LINE_SPLIT -> stringResource(R.string.t_phone_line_both_sides_apart); Rung.LINE_AND_MIC -> stringResource(R.string.t_phone_line_and_microphone); Rung.LINE_MIX -> stringResource(R.string.t_phone_line_mixed); Rung.LINE_STEREO -> stringResource(R.string.t_phone_line_opened_in_stereo); Rung.LINE_ALONE -> stringResource(R.string.t_phone_line_alone)
     Rung.APP_AND_MIC -> stringResource(R.string.t_app_sound_and_microphone); Rung.APP_WIDE_AND_MIC -> stringResource(R.string.t_all_app_sound_and_microphone); Rung.SHELL_MIC -> stringResource(R.string.t_microphone_through_the_engine)
     Rung.VOICE_RECOGNITION -> stringResource(R.string.t_microphone_voice_recognition); Rung.VOICE_COMMUNICATION -> stringResource(R.string.t_microphone_voice_communication); Rung.VOICE_CALL -> stringResource(R.string.t_voice_call_source); Rung.MIC -> stringResource(R.string.t_microphone); Rung.UNPROCESSED -> stringResource(R.string.t_microphone_unprocessed)
 }

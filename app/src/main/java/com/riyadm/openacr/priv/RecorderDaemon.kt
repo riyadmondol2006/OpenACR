@@ -21,6 +21,7 @@ import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.system.Os
+import android.telecom.TelecomManager
 import android.util.Log
 import com.riyadm.openacr.record.Rung
 import java.io.File
@@ -76,6 +77,10 @@ class RecorderDaemon(private val pkg: String, private val appUid: Int, private v
             ShellEnv.startForegroundService(i, user)
         }
     }
+
+    /** Whether the running call is one of the phone itself, over whichever network. */
+    @SuppressLint("MissingPermission")
+    private fun phoneCall() = runCatching { ctx.getSystemService(TelecomManager::class.java).isInManagedCall }.getOrDefault(false) || audio.mode == AudioManager.MODE_IN_CALL
 
     private fun inCall() = audio.mode.let { it == AudioManager.MODE_IN_CALL || it == AudioManager.MODE_IN_COMMUNICATION }
 
@@ -149,9 +154,10 @@ class RecorderDaemon(private val pkg: String, private val appUid: Int, private v
             try {
                 val out = ParcelFileDescriptor.AutoCloseOutputStream(write)
                 lateinit var c: Capture
+                val first = Rung.of(rung) ?: error("rung")
                 // Some apps call without telling the audio system. The microphone gives them away.
                 val abandoned = { !inCall() && (c.orphaned || synchronized(this) { client } == null) && (c.orphanedMs > 600_000 || callingApp() == null) }
-                c = Capture(sources, session, Rung.of(rung) ?: error("rung"), rate, nativeRate, out, spoolDir, { runCatching(abandoned).getOrDefault(false) }) { ended -> synchronized(this) { if (capture === ended) capture = null } }
+                c = Capture(sources, session, first, rate, nativeRate, first.line || phoneCall(), { audio.mode == AudioManager.MODE_IN_COMMUNICATION }, { audio.isMicrophoneMute }, out, spoolDir, { runCatching(abandoned).getOrDefault(false) }) { ended -> synchronized(this) { if (capture === ended) capture = null } }
                 synchronized(this) { capture = c }
             } catch (t: Throwable) { runCatching { read.close() }; runCatching { write.close() }; throw t }
             read

@@ -87,6 +87,28 @@ class FileTest {
         add("c", 3, dieAfter = 1); add("d", 2); assertEquals("the leftover of another part goes too", 16, packets())
     }
 
+    @Test fun overlappingPartsStayInOrderAndComplete() {
+        // Packets of 64 ms. The second part begins 700 ms before the first one ended, and pauses later.
+        val a = (0 until 100).map { it * 64_000L }
+        val b = (0 until 100).map { 5_700_000L + it * 64_000L + if (it >= 50) 2_000_000 else 0 }
+        val l = Finalizer.PacketLine()
+        val out = (a + b).map(l::place)
+        for (i in 1 until out.size) assertTrue("packet $i after ${out[i] - out[i - 1]}", out[i] - out[i - 1] >= 57_000)
+        assertEquals("on time again after the pause", b.last(), out.last()); assertEquals(b.last() + 64_000, l.endUs)
+        val even = Finalizer.PacketLine(); assertEquals(a, a.map(even::place))
+        // Encoders round their times. That must not add up.
+        val round = Finalizer.PacketLine(); val r = (0 until 1000).map { it * 1024L * 1_000_000 / 48000 }; assertEquals(r, r.map(round::place))
+    }
+
+    @Test fun plainAacNeedsNoWriterOfAndroid() {
+        val j = tmp.newFile()
+        JournalWriter(j, JSONObject().put("session", "a").put("format", "auto")).apply { csd(JSONObject().put("mime", "audio/mp4a-latm").put("rate", 16000).put("channels", 2)); repeat(10) { packet(it * 64_000L, ByteBuffer.wrap(ByteArray(300)), 300) }; close() }
+        val t = tmp.newFile(); val res = Finalizer.build(j, Format.AUTO, t, plain = true)
+        assertEquals(640L, res.durationMs); assertEquals(10 * 307, t.length().toInt())
+        val h = t.readBytes().copyOf(7).map { it.toInt() and 0xFF }
+        assertEquals(0xFFF, h[0] shl 4 or (h[1] shr 4)); assertEquals("16 kHz", 8, h[2] shr 2 and 15); assertEquals(2, (h[2] and 1 shl 2) or (h[3] shr 6)); assertEquals(307, (h[3] and 3 shl 11) or (h[4] shl 3) or (h[5] shr 5))
+    }
+
     @Test fun partWithoutFormatTakesItFromTheNext() {
         // Killed half a second into the call: only the header made it to the disk.
         val first = tmp.newFile().also { JournalWriter(it, JSONObject().put("session", "a").put("format", "wav")).close() }

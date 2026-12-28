@@ -14,23 +14,21 @@ import java.nio.ByteOrder
 object Finalizer {
     class Result(val durationMs: Long, val packets: Int, /** Packets that could not be used, because nothing says how they are encoded. */ val unread: Int, val peaks: ByteArray?, val events: List<Pair<Long, JSONObject>>, val rate: Int, val channels: Int)
 
-    fun build(journal: File, format: Format, target: File): Result {
+    /** @param plain without Android's own file writer, for the case that it refuses. Only for AAC. */
+    fun build(journal: File, format: Format, target: File, plain: Boolean = false): Result {
         val events = ArrayList<Pair<Long, JSONObject>>()
         var peaks: ByteArray? = null
         var writer: PacketWriter? = null
         var fmt: JSONObject? = null
         var packets = 0
         var unread = 0
-        var last = -1L
-        var prev = 0L
+        val line = PacketLine()
         try {
             for (r in JournalReader(journal).records()) when (r.type) {
-                JournalWriter.CSD -> if (writer == null) { fmt = r.json(); writer = open(format, fmt, target) }
+                JournalWriter.CSD -> if (writer == null) { fmt = r.json(); writer = if (plain && format.codec == MediaFormat.MIMETYPE_AUDIO_AAC) AdtsWriter(target, fmt) else open(format, fmt, target) }
                 JournalWriter.PACKET -> if (writer == null) unread++ else writer.let {
-                    // Players and the muxer need strictly rising timestamps, also where a call was resumed.
-                    val pts = if (r.ptsUs <= last) last + 1 else r.ptsUs
-                    it.write(pts, r.data)
-                    prev = last; last = pts; packets++
+                    it.write(line.place(r.ptsUs), r.data)
+                    packets++
                 }
                 JournalWriter.EVENT -> r.json().let { if (!Parts.isEdge(it)) events += r.ptsUs to it else peaks = null }
                 JournalWriter.PEAKS -> peaks = r.data
@@ -38,8 +36,7 @@ object Finalizer {
         } finally { writer?.close() }
         val rate = fmt?.optInt("rate") ?: 0
         val ch = fmt?.optInt("channels") ?: 1
-        val tail = if (last > 0 && prev in 0 until last) last - prev else 0
-        val duration = writer?.ms ?: if (last < 0) 0 else (last + tail) / 1000
+        val duration = writer?.ms ?: line.endUs / 1000
         return Result(duration, packets, unread, peaks, events, rate, ch)
     }
 
@@ -54,6 +51,29 @@ object Finalizer {
         }
     }
 
+
+    /**
+     * Gives every packet its place after the one before. The parts of an interrupted call can overlap by a moment. No
+     * sound is left out for that; the later part moves back a little, until a pause lets it catch up.
+     */
+    class PacketLine {
+        private var last = -1L
+        private var length = 0L
+        private var shift = 0L
+        val endUs get() = if (last < 0) 0 else last + length
+
+        fun place(ptsUs: Long): Long {
+            if (last < 0) { last = ptsUs.coerceAtLeast(0); return last }
+            // A pause between packets is room to catch up.
+            shift -= (ptsUs + shift - last - length).coerceIn(0, shift)
+            var at = ptsUs + shift
+            if (at < last + maxOf(length * 9 / 10, 1)) { at = last + maxOf(length, 1); shift = at - ptsUs }
+            // The usual distance of two packets. Neither a gap nor an overlap says anything about it.
+            else if (shift == 0L && (length == 0L || at - last < length * 3 / 2)) length = at - last
+            last = at
+            return at
+        }
+    }
 
     private const val GAP_MS = 150
     private const val MAX_GAP_MS = 900_000L
@@ -85,6 +105,27 @@ object Finalizer {
         }
 
         override fun close() { try { if (written > 0) mux.stop() } finally { mux.release() } }
+    }
+
+    /** Plain AAC with a small header before each packet. Every player knows it, and nothing can refuse to write it. */
+    class AdtsWriter(target: File, f: JSONObject) : PacketWriter {
+        private val out = target.outputStream().buffered(64 * 1024)
+        private val rate = f.getInt("rate")
+        private val index = RATES.indexOf(rate).coerceAtLeast(0)
+        private val channels = f.getInt("channels")
+        private var packets = 0L
+        override val ms get() = packets * 1024 * 1000 / rate
+
+        override fun write(ptsUs: Long, data: ByteArray) {
+            val n = data.size + 7
+            out.write(byteArrayOf(-1, 0xF1.toByte(), (1 shl 6 or (index shl 2) or (channels shr 2)).toByte(), ((channels and 3 shl 6) or (n shr 11)).toByte(), (n shr 3).toByte(), ((n and 7 shl 5) or 0x1F).toByte(), 0xFC.toByte()))
+            out.write(data)
+            packets++
+        }
+
+        override fun close() = out.close()
+
+        private companion object { val RATES = listOf(96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000) }
     }
 
     /** AMR files have no timestamps, so a gap has to be filled for everything after it to stay in its place. */

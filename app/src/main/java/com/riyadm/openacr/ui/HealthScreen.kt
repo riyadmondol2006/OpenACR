@@ -293,7 +293,7 @@ fun EngineScreen(back: () -> Unit) {
                 tuning.groupBy { it.situation }.entries.forEachIndexed { i, (s, l) ->
                     if (i > 0) Divide()
                     val parts = s.split('/')
-                    val who = if (parts[0] == "phone") stringResource(R.string.t_phone_calls) else if (parts[0] == "voip") stringResource(R.string.t_calls_in_apps) else com.riyadm.openacr.detect.VoipApps.label(ctx, parts[0]) ?: parts[0]
+                    val who = if (parts[0] == "phone") stringResource(R.string.t_phone_calls) else if (parts[0] == "wifi") stringResource(R.string.t_phone_calls_over_wi_fi) else if (parts[0] == "voip") stringResource(R.string.t_calls_in_apps) else com.riyadm.openacr.detect.VoipApps.label(ctx, parts[0]) ?: parts[0]
                     val best = l.maxBy { it.good - it.bad }
                     val where = when (parts.getOrNull(1)) { "bluetooth" -> "Bluetooth"; "wired" -> stringResource(R.string.t_wired_headset); "speaker" -> stringResource(R.string.t_loudspeaker); else -> stringResource(R.string.t_at_the_ear) }
                     val without = if (parts.getOrNull(2) == "app") " · " + stringResource(R.string.t_without_the_engine_2) else ""

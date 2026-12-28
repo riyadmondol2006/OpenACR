@@ -30,11 +30,15 @@ checked against the app's user id.
 1. **Noticing the call.** Phone state broadcasts, the audio mode, call notifications and the engine all report to
    [CallBrain](../app/src/main/java/com/riyadm/openacr/detect/CallBrain.kt). One of them is enough. None of them polls, so nothing runs between calls.
 2. **Deciding.** [Policy](../app/src/main/java/com/riyadm/openacr/detect/Policy.kt) applies the rules. When in doubt it records.
-3. **Capturing.** [Ladder](../app/src/main/java/com/riyadm/openacr/record/Ladder.kt) starts with the method that worked best on this phone. Exact zeros mean that
-   nothing is connected, so it moves on to the next one, while the recording goes on. A call that is still ringing or on hold looks the same, so no
-   verdict is final: it rests on the method with the microphone and looks at the others again, also at other sample rates.
-4. **Aligning.** [TimelineMixer](../app/src/main/java/com/riyadm/openacr/dsp/TimelineMixer.kt) puts both sides on one clock. Some phones return the same sound for both
-   sides; that is noticed and stored as one channel.
+3. **Capturing.** A phone call can run over the phone line, or over Wi-Fi, where it is ordinary app sound, and it can change from one to the other
+   while people talk. So the engine opens the phone line, the sound of apps and the microphone **at the same time**, and
+   [Chooser](../app/src/main/java/com/riyadm/openacr/dsp/Chooser.kt) picks the voices out of them ten times a second. If your side of the line misses your voice, the
+   microphone steps in at once. If the same voice arrives in two places, it is kept once.
+   Meanwhile [Ladder](../app/src/main/java/com/riyadm/openacr/record/Ladder.kt) looks for the best way to open the line. That differs per phone: two inputs, one in
+   stereo, one mixed, at different sample rates. Trying another way does not touch the microphone or app sound. What worked is remembered and comes first
+   in the next call.
+4. **Aligning.** [TimelineMixer](../app/src/main/java/com/riyadm/openacr/dsp/TimelineMixer.kt) puts all inputs on one clock. It never drops sound that arrives late
+   because the phone was busy. Some phones return the same sound for both sides; that is noticed too.
 5. **Writing.** Encoded packets go to a [journal](../app/src/main/java/com/riyadm/openacr/record/Journal.kt), flushed every half second. If the app dies, the
    engine continues into a file of its own, and both parts are joined later.
 6. **Finishing.** The journal becomes an M4A, Ogg, FLAC, AMR or WAV file without encoding again. It is deleted only after the finished file was checked.
@@ -44,11 +48,11 @@ checked against the app's user id.
 
 | Method | Phone calls | Calls in apps | Needs |
 |---|---|---|---|
-| Uplink and downlink apart | both sides, stereo | | engine |
-| Downlink and microphone | both sides, stereo | | engine |
-| Call line in stereo | both sides, stereo | | engine |
-| Mixed call line | both sides, mono | | engine |
-| App playback and microphone | | both sides, stereo | engine, Android 11+ (14+ without root) |
+| Uplink and downlink apart, plus app sound and microphone | both sides, stereo | | engine |
+| Call line in stereo, plus app sound and microphone | both sides, stereo | | engine |
+| Downlink, plus app sound and microphone | both sides, stereo | | engine |
+| Mixed call line, plus app sound and microphone | both sides | | engine |
+| App sound and microphone | both sides over Wi-Fi, stereo | both sides, stereo | engine, Android 11+ (14+ without root) |
 | Microphone through the engine | your side | your side | engine |
 | Voice recognition source | your side, theirs faint | your side, theirs faint | accessibility service |
 
@@ -66,8 +70,8 @@ microphone at once and changes over as soon as the engine is there, in the same 
 ## Nothing phones
 
 We found no single published cause for call recorders failing on Nothing and CMF phones, and had none to test on. What reports of phones with the same
-chips describe is a phone line that delivers pure silence in mono, or only at one sample rate, and downlink sound that is missing on some MediaTek
-models. OpenACR therefore also opens the line in stereo and at other rates, treats a nearly silent line as dead, and falls back to downlink plus
+chips describe is a phone line that delivers pure silence in mono, or only at one sample rate, downlink sound that is missing on some MediaTek
+models, and Wi-Fi Calling, which never touches the phone line. OpenACR therefore also opens the line in stereo and at other rates, treats a nearly silent line as dead, and falls back to downlink plus
 microphone while the call is running. On these phones, set the battery use of OpenACR to *Unrestricted*, and do not run the phone's own call recorder at
 the same time. Reports from owners are welcome.
 
@@ -77,5 +81,15 @@ the same time. Reports from owners are welcome.
 - On Android 11 and later the paired engine needs Wi-Fi once after each restart. Any network will do, also one without internet. Until then the
   accessibility service records.
 - Android 8 to 10 has no wireless debugging on the phone itself. There the engine needs root, or Shizuku started from a computer.
+- Phone calls over Wi-Fi need Android 14 for both sides, or root. Before that, Android does not let the shell hear app sound.
 - Two calls in apps that follow each other within a second and a half become one recording.
 - Banking or "advanced protection" modes that forbid accessibility services or debugging also forbid recording.
+
+## Trying a phone without installing anything
+
+The debug build contains a small tool that runs only the capture part and prints how loud both sides are:
+
+```sh
+adb push app/build/outputs/apk/debug/app-debug.apk /data/local/tmp/probe.apk
+adb shell CLASSPATH=/data/local/tmp/probe.apk app_process / com.riyadm.openacr.priv.EngineProbe line_split 12
+```

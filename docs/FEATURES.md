@@ -46,9 +46,10 @@ when it records.
 | Problem | What OpenACR does about it |
 |---|---|
 | Only one side in WhatsApp and similar apps ("VoIP apps are unaffected" by its ADB mode) | The engine takes the other person's voice from the app's own playback and yours from the microphone |
+| Phone calls over Wi-Fi come out silent, because they never touch the phone line | Listens to the line, app sound and the microphone at the same time and takes whatever carries a voice |
 | Both sides mixed into one channel | You and them on separate channels, so each can be made louder later |
 | Recordings that turn out empty weeks later | Every recording is checked. Silence or a missing side is reported right after the call |
-| Stops at the first method that fails | Notices silence *during* the call, changes the method within seconds, and remembers per phone, app and headset what worked |
+| Stops at the first method that fails | Notices silence *during* the call, changes the method within seconds while the microphone and app sound keep running, and remembers per phone, app and headset what worked |
 | A crash or an empty battery loses the recording | Sound is written to a crash-safe journal and turned into a normal file later, also after a restart |
 | The phone closes the app during a call | The engine keeps recording on its own and wakes the app again |
 | Missed calls go unnoticed | The call log is compared with the library twice a day |

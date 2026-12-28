@@ -11,6 +11,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Log
 import com.riyadm.openacr.dsp.Resampler
+import com.riyadm.openacr.dsp.TimelineMixer
 import com.riyadm.openacr.priv.IRecorderDaemon
 import com.riyadm.openacr.priv.Wire
 import org.json.JSONObject
@@ -31,6 +32,22 @@ abstract class PcmSource {
     /** One of several inputs broke. The rest goes on, but the method has to be opened again. */
     @Volatile var dead = false
         protected set
+    /** Whether the two channels are the two sides at the moment. Null when the method alone tells. */
+    @Volatile var split: Boolean? = null
+        protected set
+    /** How long the other person was heard in app sound, and on the phone line. */
+    @Volatile var appMs = 0L
+        protected set
+    @Volatile var lineMs = 0L
+        protected set
+    /** Their side of the phone line has been exactly silent. */
+    @Volatile var lineDeaf = false
+        protected set
+    /** Both sides of the line turned out to be the same sound. */
+    @Volatile var twins = false
+        protected set
+    /** How old the sound is when it gets here. */
+    open val delayMs get() = 0
     fun poll(ms: Long): Chunk? = queue.poll(ms, TimeUnit.MILLISECONDS)
     abstract fun close()
     protected fun put(c: Chunk) { if (!queue.offer(c)) { queue.poll(); queue.offer(c) } }
@@ -47,13 +64,15 @@ class DaemonSource(private val daemon: IRecorderDaemon, private val session: Str
             while (!closed) {
                 val f = Wire.read(s) ?: break
                 if (f.type == Wire.PCM) put(Chunk(f.samples(), 2))
-                else if (f.type == Wire.INFO) JSONObject(f.text()).let { silenced = it.optBoolean("silenced"); dead = it.optBoolean("dead") }
+                else if (f.type == Wire.INFO) JSONObject(f.text()).let { silenced = it.optBoolean("silenced"); dead = it.optBoolean("dead"); split = it.optBoolean("split", true); appMs = it.optLong("appMs"); lineMs = it.optLong("lineMs"); lineDeaf = it.optLong("lineZero") > 700; twins = it.optBoolean("twins") }
             }
         } catch (e: Exception) { if (!closed) Log.w("OpenACR.recorder", "pipe", e) }
         ended = true
     }, "daemon-pcm").apply { start() }
 
-    fun switch(rung: Rung, native: Int) { dead = false; silenced = false; daemon.switchRung(rung.id, native) }
+    override val delayMs get() = TimelineMixer.LATENCY_MS
+
+    fun switch(rung: Rung, native: Int) { dead = false; twins = false; silenced = false; daemon.switchRung(rung.id, native) }
 
     override fun close() {
         // First the end, then the reader: it still gets everything that was on its way.

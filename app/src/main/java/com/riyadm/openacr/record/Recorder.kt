@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.MediaFormat
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
@@ -21,6 +22,7 @@ import com.riyadm.openacr.data.Tuning
 import com.riyadm.openacr.detect.CallInfo
 import com.riyadm.openacr.dsp.Block
 import com.riyadm.openacr.dsp.Peaks
+import com.riyadm.openacr.dsp.TimelineMixer
 import com.riyadm.openacr.dsp.TwinDetector
 import com.riyadm.openacr.dsp.VoiceLeveler
 import com.riyadm.openacr.dsp.measure
@@ -144,6 +146,13 @@ class Recorder(private val ctx: Context) {
         private var peaks = Peaks(1)
         private val twins = TwinDetector()
         private var splitFrames = 0L
+        /** Whether the last sound came as two separate sides. */
+        private var apart = true
+        /** Where the other person was heard, over the whole call. */
+        private val seen = HashMap<PcmSource, Pair<Long, Long>>()
+        private var modeAt = 0L
+        private var netMs = 0L
+        private var lineModeMs = 0L
         private var framesOut = 0L
         private var startNs = 0L
         private var restore: (() -> Unit)? = null
@@ -196,16 +205,20 @@ class Recorder(private val ctx: Context) {
 
         private fun climb(daemon: IRecorderDaemon?): Ladder {
             val a = (Privileged.state.value as? Privileged.State.Ready)?.abilities
-            situation = listOf(if (phone) "phone" else info.appPackage ?: info.kind.name.lowercase(), route(), if (daemon != null) "engine" else "app").joinToString("/")
+            situation = listOf(if (phone) (if (audio.mode == AudioManager.MODE_IN_COMMUNICATION) "wifi" else "phone") else info.appPackage ?: info.kind.name.lowercase(), route(), if (daemon != null) "engine" else "app").joinToString("/")
+            var trusted = emptySet<Rung>()
             val order = if (info.kind == Kind.MIC) listOf(Rung.MIC, Rung.VOICE_RECOGNITION) else {
                 val base = Ladder.order(phone, a == null || a.phoneBothSides || a.uplink, a?.app != false, daemon != null, Build.VERSION.SDK_INT)
                 val known = runBlocking { Graph.db.misc().tuning(situation) }
+                trusted = known.filter { it.good > it.bad }.mapNotNull { Rung.of(it.rung) }.toSet()
                 val sorted = Ladder.learned(base, known.associate { it.rung to it.good }, known.associate { it.rung to it.bad })
                 val picked = Rung.of(if (phone) p.phoneSource.value else p.voipSource.value)
                 // A method picked by hand goes first; the others stay as a safety net.
                 if (picked != null && picked in base) listOf(picked) + (sorted - picked) else sorted
             }
-            return Ladder(order, phone).also { ladder = it; ladders += situation to it; reopened.clear() }
+            // Android 11 only lets the shell listen after one of its screens flashed up.
+            val slow = Build.VERSION.SDK_INT == 30 && a?.uid == 2000
+            return Ladder(order, phone, slow, trusted).also { ladder = it; ladders += situation to it; reopened.clear() }
         }
 
         private fun record() {
@@ -228,6 +241,8 @@ class Recorder(private val ctx: Context) {
                 val c = s.poll(500)
                 if (c != null) { idle = 0; write(c, s) }
                 if (source !== s) continue
+                val now = SystemClock.elapsedRealtime()
+                if (phone && now - modeAt > 1000) { modeAt = now; val net = audio.mode == AudioManager.MODE_IN_COMMUNICATION; if (net) netMs += 1000 else lineModeMs += 1000; ladder.overNet = net }
                 when {
                     s.ended && c == null -> lost(s, "stopped")
                     s.dead -> lost(s, "input stopped")
@@ -343,7 +358,7 @@ class Recorder(private val ctx: Context) {
             levelers = List(outChannels) { VoiceLeveler(rate, p.autoLevel.value, boost, if (clean) 6f else 14f) }
         }
 
-        private fun header() = JSONObject().put("session", id).put("t0", System.currentTimeMillis()).putOpt("continues", continues).put("format", format.id).put("rate", rate).put("channels", outChannels).put("info", info.json())
+        private fun header() = JSONObject().put("session", id).put("t0", System.currentTimeMillis() - (System.nanoTime() - startNs) / 1_000_000).putOpt("continues", continues).put("format", format.id).put("rate", rate).put("channels", outChannels).put("info", info.json())
 
         private fun write(c: Chunk, from: PcmSource?) {
             val frames = c.frames
@@ -352,10 +367,11 @@ class Recorder(private val ctx: Context) {
             val me = measure(c.pcm, frames, 0, c.channels)
             val them = if (c.channels == 2) measure(c.pcm, frames, 1, 2) else me
             if (from != null) {
-                val want = ladder.observe(me, them, ms, from.silenced, audio.isMicrophoneMute)
+                val want = ladder.observe(me, them, ms, from.silenced, audio.isMicrophoneMute, from.lineDeaf, from.twins)
                 if (want != null) change(want)
             }
-            val split = c.channels == 2 && ladder.current.split
+            if (from != null) { apart = from.split ?: ladder.current.split; if (from.appMs > 0 || from.lineMs > 0) seen[from] = from.appMs to from.lineMs }
+            val split = c.channels == 2 && apart
             if (split) { splitFrames += frames; if (from != null) twins.add(c.pcm, frames) }
             val e = encoder ?: return
             val pcm = arrange(c, frames, split)
@@ -364,7 +380,7 @@ class Recorder(private val ctx: Context) {
             if (levels.subscriptionCount.value > 0) levels.value = me.level() to them.level()
             // Switching methods leaves a hole. Fill it, so positions keep matching the clock.
             val due = (System.nanoTime() - startNs) / 1000 * rate / 1_000_000 - framesOut - frames
-            if (due > rate * 7L / 10) {
+            if (due > rate * (700L + (from?.delayMs ?: TimelineMixer.LATENCY_MS)) / 1000) {
                 val hole = ShortArray(rate / 10 * outChannels)
                 repeat((due / (rate / 10)).toInt().coerceAtMost(600)) { e.put(hole, rate / 10); framesOut += rate / 10; for (ch in 0 until outChannels) peaks.add(0) }
             }
@@ -404,7 +420,9 @@ class Recorder(private val ctx: Context) {
                 else -> Health.UNKNOWN
             }
             if (info.kind != Kind.MIC) runBlocking {
-                for ((where, l) in ladders) {
+                for ((at, l) in ladders) {
+                    // What works over Wi-Fi says nothing about the line, and the other way round.
+                    val where = if (phone && netMs > lineModeMs) at.replaceFirst("phone/", "wifi/") else at
                     val old = Graph.db.misc().tuning(where).associateBy { it.rung }
                     for ((r, good) in Ladder.verdicts(l.scores, info.direction != Direction.IN)) {
                         val o = old[r.id] ?: Tuning(where, r.id, 0, 0, 0)
@@ -413,7 +431,10 @@ class Recorder(private val ctx: Context) {
                     }
                 }
             }
-            return Summary(health, rung.id, truly)
+            // A phone call over Wi-Fi is heard in app sound, whichever way the line was opened next to it.
+            val byApp = seen.values.sumOf { it.first }
+            val byLine = seen.values.sumOf { it.second }
+            return Summary(health, if (rung.line && byApp > byLine) Rung.APP_AND_MIC.id else rung.id, truly)
         }
 
         private inner class Idle : PcmSource() { init { ended = true }; override fun close() {} }
@@ -450,9 +471,12 @@ class Recorder(private val ctx: Context) {
             val format = Format.of(head.optString("format"))
             var info = fallback ?: runCatching { CallInfo(facts.getJSONObject("info")) }.getOrNull() ?: CallInfo(head.getJSONObject("info"))
             workDir.mkdirs()
-            val temp = File(workDir, journal.nameWithoutExtension + "." + format.ext)
+            // Should Android's file writer refuse twice, the same sound goes into a simpler kind of file.
+            val plain = tries >= 2 && format.codec == MediaFormat.MIMETYPE_AUDIO_AAC
+            val ext = if (plain) "aac" else format.ext
+            val temp = File(workDir, journal.nameWithoutExtension + "." + ext)
             if (workDir.usableSpace < journal.length() + 10_000_000) throw IOException("the phone is full")
-            val res = try { Finalizer.build(journal, format, temp).also { if (tries < 3) { if (it.packets == 0 && it.unread > 0) throw IOException("the sound format is unknown"); verify(temp, format, it) } } } catch (t: Throwable) {
+            val res = try { Finalizer.build(journal, format, temp, plain).also { if (tries < 3) { if (it.packets == 0 && it.unread > 0) throw IOException("the sound format is unknown"); verify(temp, format, it) } } } catch (t: Throwable) {
                 temp.delete()
                 if (fallback != null && !facts.has("info")) facts.put("info", fallback.json())
                 runCatching { side.writeText(facts.put("tries", tries + 1).toString()) }
@@ -467,10 +491,10 @@ class Recorder(private val ctx: Context) {
             val health = sum?.health ?: Health.RECOVERED
             val draft = Recording(
                 uri = "", fileName = "", kind = info.kind, appPackage = info.appPackage, direction = info.direction, number = info.number, numberKey = Names.key(info.number), name = info.name,
-                sortName = (info.name ?: info.number.orEmpty()).lowercase(), startedAt = info.startedAt, durationMs = res.durationMs, sizeBytes = temp.length(), mime = format.mime,
+                sortName = (info.name ?: info.number.orEmpty()).lowercase(), startedAt = info.startedAt, durationMs = res.durationMs, sizeBytes = temp.length(), mime = if (plain) "audio/aac" else format.mime,
                 channels = if (sum?.split == false) 1 else res.channels, sim = info.sim, method = sum?.method, health = health,
             )
-            val saved = try { Graph.library.publish(temp, draft, format.ext, res.events.filter { it.second.optBoolean("mark") }.map { it.first / 1000 }, sum == null, res.peaks?.let { p -> p to res.channels }) } finally { temp.delete() }
+            val saved = try { Graph.library.publish(temp, draft, ext, res.events.filter { it.second.optBoolean("mark") }.map { it.first / 1000 }, sum == null, res.peaks?.let { p -> p to res.channels }) } finally { temp.delete() }
             drop()
             Graph.afterCall.onSaved(saved, live)
         }

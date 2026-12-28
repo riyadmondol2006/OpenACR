@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Process
 import android.system.Os
 import android.util.Log
+import com.riyadm.openacr.dsp.Chooser
 import com.riyadm.openacr.dsp.Resampler
 import com.riyadm.openacr.dsp.TimelineMixer
 import com.riyadm.openacr.record.Rung
@@ -31,7 +32,7 @@ internal class Input(val name: String, private val record: AudioRecord, private 
         private set
     private val thread = Thread({ loop() }, "in-$name")
 
-    fun start() { record.startRecording(); if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IOException("$name refused"); thread.start() }
+    fun start() { lanes.forEach { l -> l.forEach(mixer::begin) }; record.startRecording(); if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IOException("$name refused"); thread.start() }
 
     val silenced get() = Build.VERSION.SDK_INT >= 29 && runCatching { record.activeRecordingConfiguration?.isClientSilenced }.getOrNull() == true
 
@@ -79,7 +80,7 @@ class Sources(private val ctx: Context) {
     private fun open(source: Int, rate: Int, stereo: Boolean): AudioRecord {
         val mask = if (stereo) AudioFormat.CHANNEL_IN_STEREO else AudioFormat.CHANNEL_IN_MONO
         val fmt = AudioFormat.Builder().setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(mask).build()
-        val size = maxOf(AudioRecord.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT), rate * if (stereo) 2 else 1) // half a second
+        val size = maxOf(AudioRecord.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT), rate * if (stereo) 8 else 4) // two seconds, for a phone that is busy
         val r = try {
             AudioRecord.Builder().apply { if (Build.VERSION.SDK_INT >= 31) setContext(ctx) }.setAudioSource(source).setAudioFormat(fmt).setBufferSizeInBytes(size).build()
         } catch (_: Exception) {
@@ -91,7 +92,8 @@ class Sources(private val ctx: Context) {
     }
 
     /** What the calling app plays to the user, i.e. the other person's voice. It keeps playing normally. */
-    fun appPlayback(wide: Boolean): Pair<AudioRecord, () -> Unit> {
+    /** @param system also hears what only parts of the system may hear, like a phone call that runs over Wi-Fi */
+    fun appPlayback(wide: Boolean, system: Boolean = wide): Pair<AudioRecord, () -> Unit> {
         if (Build.VERSION.SDK_INT < 30) throw IOException("needs Android 11")
         val pkg = "android.media.audiopolicy"
         val ruleB = Class.forName("$pkg.AudioMixingRule\$Builder")
@@ -100,13 +102,13 @@ class Sources(private val ctx: Context) {
             val add = ruleB.getMethod("addRule", AudioAttributes::class.java, Int::class.javaPrimitiveType)
             for (u in usages) add.invoke(b, AudioAttributes.Builder().setUsage(u).build(), 1)
             ruleB.getMethod("voiceCommunicationCaptureAllowed", Boolean::class.javaPrimitiveType).invoke(b, true)
-            if (wide) runCatching { ruleB.getMethod("allowPrivilegedPlaybackCapture", Boolean::class.javaPrimitiveType).invoke(b, true) }
+            if (system) runCatching { ruleB.getMethod("allowPrivilegedPlaybackCapture", Boolean::class.javaPrimitiveType).invoke(b, true) }
             ruleB.getMethod("build").invoke(b)!!
         }
         val mixB = Class.forName("$pkg.AudioMix\$Builder")
         val mix = mixB.getConstructor(rule.javaClass).newInstance(rule).let { b ->
-            // Android gives media sound to such a capture only at up to 16 kHz.
-            val f = AudioFormat.Builder().setSampleRate(if (wide) 16000 else 48000).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
+            // Android allows such a capture only up to 16 kHz.
+            val f = AudioFormat.Builder().setSampleRate(if (system) 16000 else 48000).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
             mixB.getMethod("setFormat", AudioFormat::class.java).invoke(b, f)
             mixB.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(b, 3) // loop back and keep rendering
             mixB.getMethod("build").invoke(b)!!
@@ -127,39 +129,33 @@ class Sources(private val ctx: Context) {
         } catch (t: Throwable) { runCatching(close); throw t }
     }
 
-    private fun input(name: String, source: Int, rate: Int, native: Int, mixer: TimelineMixer, vararg lanes: Int) = Input(name, record(source, if (native > 0) native else rate), rate, mixer, arrayOf(lanes)) {}
-
-    private fun playback(rate: Int, mixer: TimelineMixer, wide: Boolean): Input {
-        val (r, close) = appPlayback(wide)
-        return Input("app", r, rate, mixer, arrayOf(intArrayOf(1)), close)
+    internal fun line(kind: Line, rate: Int, native: Int, mixer: TimelineMixer): List<Input> {
+        val at = if (native > 0) native else rate
+        fun one(name: String, source: Int, vararg lanes: Int) = Input(name, record(source, at), rate, mixer, arrayOf(lanes)) {}
+        return when (kind) {
+            Line.NONE -> emptyList()
+            Line.SPLIT -> {
+                val first = one("uplink", MediaRecorder.AudioSource.VOICE_UPLINK, Chooser.UP)
+                try { listOf(first, one("downlink", MediaRecorder.AudioSource.VOICE_DOWNLINK, Chooser.DOWN)) } catch (t: Throwable) { first.stop(); throw t }
+            }
+            Line.DOWN -> listOf(one("downlink", MediaRecorder.AudioSource.VOICE_DOWNLINK, Chooser.DOWN))
+            Line.STEREO -> listOf(Input("stereo call", record(MediaRecorder.AudioSource.VOICE_CALL, at, true), rate, mixer, arrayOf(intArrayOf(Chooser.UP), intArrayOf(Chooser.DOWN))) {})
+            Line.MIXED -> listOf(one("call", MediaRecorder.AudioSource.VOICE_CALL, Chooser.UP, Chooser.DOWN))
+        }
     }
 
-    private fun mic(rate: Int, mixer: TimelineMixer): Input = try { input("mic", MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, 0, mixer, 0) } catch (_: IOException) { input("rawmic", MediaRecorder.AudioSource.MIC, rate, 0, mixer, 0) }
-
-    private fun open(rung: Rung, rate: Int, native: Int, mixer: TimelineMixer): List<Input> = when (rung) {
-        Rung.LINE_SPLIT -> pair({ input("uplink", MediaRecorder.AudioSource.VOICE_UPLINK, rate, native, mixer, 0) }, { input("downlink", MediaRecorder.AudioSource.VOICE_DOWNLINK, rate, native, mixer, 1) })
-        Rung.LINE_AND_MIC -> pair({ input("downlink", MediaRecorder.AudioSource.VOICE_DOWNLINK, rate, native, mixer, 1) }, { mic(rate, mixer) })
-        Rung.LINE_STEREO -> listOf(Input("stereo call", record(MediaRecorder.AudioSource.VOICE_CALL, if (native > 0) native else rate, true), rate, mixer, arrayOf(intArrayOf(0), intArrayOf(1))) {})
-        Rung.LINE_MIX -> listOf(input("call", MediaRecorder.AudioSource.VOICE_CALL, rate, native, mixer, 0, 1))
-        Rung.APP_AND_MIC -> pair({ playback(rate, mixer, false) }, { mic(rate, mixer) })
-        Rung.APP_WIDE_AND_MIC -> pair({ playback(rate, mixer, true) }, { mic(rate, mixer) })
-        else -> listOf(input("mic", MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, 0, mixer, 0, 1))
+    internal fun app(wide: Boolean, system: Boolean, rate: Int, mixer: TimelineMixer): Input {
+        val (r, close) = appPlayback(wide, wide || system)
+        return Input("app", r, rate, mixer, arrayOf(intArrayOf(Chooser.APP)), close)
     }
 
-    private fun pair(a: () -> Input, b: () -> Input): List<Input> {
-        val first = a()
-        return try { listOf(first, b()) } catch (t: Throwable) { first.stop(); throw t }
-    }
+    internal fun mic(source: Int, rate: Int, mixer: TimelineMixer) = Input("mic$source", record(source, rate), rate, mixer, arrayOf(intArrayOf(Chooser.MIC))) {}
 
-    /** Opens and starts everything a rung needs, or throws with nothing left open. */
-    internal fun start(rung: Rung, rate: Int, native: Int, mixer: TimelineMixer): Running {
+    /** Runs [block] in a way that lets it open the microphone and the line. */
+    internal fun <T> allowed(block: () -> T): T {
         val foreground = shell && Build.VERSION.SDK_INT == 30
         if (foreground) holdForeground()
-        try {
-            val inputs = open(rung, rate, native, mixer)
-            try { inputs.forEach { it.start() } } catch (t: Throwable) { inputs.forEach { it.stop() }; throw t }
-            return Running(rung, inputs)
-        } finally { if (foreground) releaseForeground() }
+        try { return block() } finally { if (foreground) releaseForeground() }
     }
 
     /** Android 11 only lets the shell start listening while one of its screens is visible. */
@@ -170,10 +166,118 @@ class Sources(private val ctx: Context) {
 
     private fun releaseForeground() = runCatching { ProcessBuilder("am", "force-stop", ShellEnv.SHELL).start().waitFor(2, TimeUnit.SECONDS) }
 
-    internal class Running(val rung: Rung, private val inputs: List<Input>) {
-        val dead get() = inputs.any { it.dead }
-        fun info(): JSONObject = JSONObject().put("rung", rung.id).put("inputs", inputs.joinToString("+") { it.name }).put("silenced", inputs.all { it.silenced }).put("dead", dead)
-        fun stop() = inputs.forEach { it.stop() }
+    /** Ways to open the phone line. */
+    internal enum class Line { NONE, SPLIT, DOWN, STEREO, MIXED }
+    internal enum class App { NONE, CALLS, ALL }
+}
+
+/**
+ * Everything that is open for a call. The line, the sound of apps and the microphone are three separate places. Changing
+ * one never touches the others, and each is looked after on its own when it breaks.
+ */
+internal class Bench(private val sources: Sources, private val rate: Int, private val mixer: TimelineMixer, private val chooser: Chooser, private val phoneCall: Boolean, private val muted: () -> Boolean) {
+    private class Plan(val line: Sources.Line, val app: Sources.App, val mic: Boolean)
+
+    private fun plan(r: Rung) = when (r) {
+        Rung.LINE_SPLIT -> Plan(Sources.Line.SPLIT, Sources.App.CALLS, true)
+        Rung.LINE_AND_MIC -> Plan(Sources.Line.DOWN, Sources.App.CALLS, true)
+        Rung.LINE_STEREO -> Plan(Sources.Line.STEREO, Sources.App.CALLS, true)
+        Rung.LINE_MIX -> Plan(Sources.Line.MIXED, Sources.App.CALLS, true)
+        Rung.LINE_ALONE -> Plan(Sources.Line.MIXED, Sources.App.NONE, false)
+        Rung.APP_AND_MIC -> Plan(Sources.Line.NONE, Sources.App.CALLS, true)
+        Rung.APP_WIDE_AND_MIC -> Plan(Sources.Line.NONE, Sources.App.ALL, true)
+        else -> Plan(Sources.Line.NONE, Sources.App.NONE, true)
+    }
+
+    var rung: Rung = Rung.SHELL_MIC
+        private set
+    private var native = 0
+    private var plan = Plan(Sources.Line.NONE, Sources.App.NONE, false)
+    private var line = emptyList<Input>()
+    private var app: Input? = null
+    private var mic: Input? = null
+    private var micSource = 0
+    private var micSince = 0L
+    private var micWait = 2000L
+    private var appWorked = false
+    private var appRetryAt = 0L
+    private var micRetryAt = 0L
+    private var micRetry = 3000L
+
+    /** Changes to [to]. Throws when the part that makes the difference does not open; the rest keeps running then. */
+    @Synchronized
+    fun go(to: Rung, nativeRate: Int) = sources.allowed {
+        val want = plan(to)
+        var trouble: Throwable? = null
+        line.forEach { it.stop() }
+        line = emptyList()
+        // What must not run next to the line is closed before the line opens.
+        if (!want.mic) { mic?.stop(); mic = null }
+        // Opening the same method again is meant to repair it, so everything the method lives on is opened anew.
+        val again = to == rung && nativeRate == native
+        if (want.app != plan.app || app?.dead == true || again && (want.line == Sources.Line.NONE || chooser.overNet)) { app?.stop(); app = null }
+        if (again && want.line == Sources.Line.NONE) { mic?.stop(); mic = null }
+        chooser.lineChanged()
+        if (want.line != Sources.Line.NONE) try { openLine(want.line, nativeRate) } catch (t: Throwable) { trouble = t }
+        plan = want
+        if (app == null && want.app != Sources.App.NONE) try { openApp() } catch (t: Throwable) { if (want.line == Sources.Line.NONE) trouble = t else Log.w(ShellEnv.TAG, "app sound: ${t.message}") }
+        if (mic?.dead == true) { mic?.stop(); mic = null }
+        if (mic == null && want.mic) try { openMic() } catch (t: Throwable) { if (want.line == Sources.Line.NONE && want.app == Sources.App.NONE || want.line == Sources.Line.DOWN) trouble = trouble ?: t else Log.w(ShellEnv.TAG, "microphone: ${t.message}") }
+        rung = to
+        native = nativeRate
+        chooser.mixedLine = want.line == Sources.Line.MIXED
+        chooser.micOnly = want.line == Sources.Line.NONE && want.app == Sources.App.NONE
+        trouble?.let { throw it }
+        Unit
+    }
+
+    private fun started(all: List<Input>): List<Input> { try { all.forEach { it.start() } } catch (t: Throwable) { all.forEach { it.stop() }; throw t }; return all }
+    private fun openLine(kind: Sources.Line, nativeRate: Int) { line = started(sources.line(kind, rate, nativeRate, mixer)) }
+    // The voice of a phone call over Wi-Fi is played by the system. Hearing it takes the wider permission.
+    private fun openApp() { app = started(listOf(sources.app(plan.app == Sources.App.ALL, phoneCall, rate, mixer)))[0]; appWorked = true }
+
+    private fun openMic() {
+        var last: Throwable? = null
+        repeat(MICS.size) {
+            try { mic = started(listOf(sources.mic(MICS[micSource % MICS.size], rate, mixer)))[0]; micSince = System.nanoTime(); micRetry = 3000; return } catch (t: Throwable) { last = t; micSource++ }
+        }
+        throw last!!
+    }
+
+    /** Looks after app sound and microphone, about once a second. The line is up to the app, which knows what it heard. */
+    @Synchronized
+    fun nurse() {
+        val now = System.nanoTime() / 1_000_000
+        if (app?.dead == true && plan.line != Sources.Line.NONE) { app?.stop(); app = null }
+        // Where the shell may not hear app sound at all, asking again and again changes nothing.
+        if (app == null && appWorked && plan.app != Sources.App.NONE && plan.line != Sources.Line.NONE && now >= appRetryAt) { appRetryAt = now + 10_000; runCatching { openApp() } }
+        if (mic?.dead == true) { mic?.stop(); mic = null }
+        // A microphone that delivers exact silence is switched off for this process. Another kind may not be.
+        if (mic != null && chooser.needsMic && chooser.micZeroMs >= micWait && (System.nanoTime() - micSince) / 1_000_000 >= micWait && !muted()) {
+            Log.w(ShellEnv.TAG, "microphone ${MICS[micSource % MICS.size]} is silent, trying the next")
+            mic?.stop(); mic = null; micSource++
+            micWait = (micWait * 3 / 2).coerceAtMost(20_000)
+            micRetryAt = 0
+        }
+        if (mic == null && plan.mic && now >= micRetryAt) { micRetryAt = now + micRetry; micRetry = (micRetry * 2).coerceAtMost(60_000); runCatching { sources.allowed { openMic() } } }
+    }
+
+    /** Something broke that only opening the method again can repair. */
+    @get:Synchronized
+    val dead: Boolean get() = line.any { it.dead } || plan.line == Sources.Line.NONE && plan.app != Sources.App.NONE && app?.dead == true
+
+    @Synchronized
+    fun info(): JSONObject {
+        val all = line + listOfNotNull(app, mic)
+        return JSONObject().put("rung", rung.id).put("inputs", all.joinToString("+") { it.name }).put("silenced", all.isNotEmpty() && all.all { it.silenced }).put("dead", dead)
+            .put("split", chooser.split).put("appMs", chooser.themAppMs).put("lineMs", chooser.themLineMs).put("lineZero", chooser.lineZeroMs).put("twins", chooser.twins)
+    }
+
+    @Synchronized
+    fun stop() { (line + listOfNotNull(app, mic)).forEach { it.stop() }; line = emptyList(); app = null; mic = null; plan = Plan(Sources.Line.NONE, Sources.App.NONE, false) }
+
+    private companion object {
+        val MICS = listOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.VOICE_COMMUNICATION, MediaRecorder.AudioSource.UNPROCESSED, MediaRecorder.AudioSource.CAMCORDER)
     }
 }
 
@@ -181,12 +285,13 @@ class Sources(private val ctx: Context) {
  * A running capture. Audio goes into the pipe the app reads. Should the app go away, it goes into a file instead,
  * which the app collects when it is back.
  */
-class Capture(private val sources: Sources, val session: String, private val first: Rung, private val rate: Int, private var native: Int, private var out: OutputStream?, private val spoolDir: File, private val abandoned: () -> Boolean, private val onEnd: (Capture) -> Unit) {
+class Capture(sources: Sources, val session: String, first: Rung, private val rate: Int, private var native: Int, private val phoneCall: Boolean, private val overNet: () -> Boolean, muted: () -> Boolean, private var out: OutputStream?, private val spoolDir: File, private val abandoned: () -> Boolean, private val onEnd: (Capture) -> Unit) {
     private val start = System.nanoTime()
-    private val mixer = TimelineMixer(rate, 2, start)
+    private val mixer = TimelineMixer(rate, 4, start)
+    private val chooser = Chooser(rate)
+    private val bench = Bench(sources, rate, mixer, chooser, phoneCall, muted)
     private val queue = ArrayBlockingQueue<ByteArray>(400)
     @Volatile private var running = true
-    @Volatile private var active: Sources.Running? = null
     /** The app no longer reads. */
     @Volatile var orphaned = false
         private set
@@ -196,7 +301,8 @@ class Capture(private val sources: Sources, val session: String, private val fir
     private var spooled = 0L
 
     init {
-        active = sources.start(first, rate, native, mixer)
+        chooser.overNet = overNet()
+        try { bench.go(first, native) } catch (t: Throwable) { bench.stop(); throw t }
         Thread({ pump() }, "mix").start()
         Thread({ drain() }, "out").start()
     }
@@ -204,17 +310,15 @@ class Capture(private val sources: Sources, val session: String, private val fir
     @Synchronized
     fun switch(rung: Rung, native: Int) {
         if (!running) return
-        val before = active?.rung
-        active?.stop()
-        active = null
-        try { active = sources.start(rung, rate, native, mixer); this.native = native } catch (t: Throwable) {
+        val before = bench.rung
+        try { bench.go(rung, native); this.native = native } catch (t: Throwable) {
             // Better the old method than none while the app looks for another one.
-            if (before != null) runCatching { active = sources.start(before, rate, this.native, mixer) }
+            runCatching { bench.go(before, this.native) }
             throw t
         } finally { report() }
     }
 
-    private fun report() { active?.let { offer(Wire.pack(Wire.INFO, it.info().toString().toByteArray())) } }
+    private fun report() = offer(Wire.pack(Wire.INFO, bench.info().toString().toByteArray()))
 
     private fun offer(frame: ByteArray) {
         // A reader that has been stuck for half a minute is as good as gone.
@@ -228,12 +332,14 @@ class Capture(private val sources: Sources, val session: String, private val fir
         while (running) {
             Thread.sleep(100)
             // One look at the clock per round. Asking again would find a few new samples every time and never end.
-            for (block in mixer.due(System.nanoTime(), rate / 5)) offer(Wire.pack(block))
-            // An input that just died is reported at once, everything else every two seconds.
-            if (++tick % 20 == 0 || active?.dead == true && tick % 5 == 0) report()
+            for (block in mixer.due(System.nanoTime(), rate / 5)) offer(Wire.pack(chooser.pick(block)))
+            // An input that just died is reported at once, everything else every second.
+            if (++tick % 10 == 0 || bench.dead && tick % 5 == 0) report()
+            if (tick % 10 == 0) { chooser.overNet = overNet(); bench.nurse() }
             // Without a reader and without a call there is nothing left to record.
             if (tick % 50 == 0 && abandoned()) { Log.i(ShellEnv.TAG, "nobody needs $session any more"); Thread { stop() }.start() }
         }
+        for (block in mixer.rest(System.nanoTime(), rate / 5)) offer(Wire.pack(chooser.pick(block)))
         queue.offer(END, 1, TimeUnit.SECONDS)
     }
 
@@ -259,7 +365,7 @@ class Capture(private val sources: Sources, val session: String, private val fir
         if (spooled > MAX_SPOOL || spoolDir.usableSpace < 300L shl 20) return@runCatching
         val s = spool ?: File(spoolDir, "$session-${System.currentTimeMillis()}.spool").also { it.createNewFile(); Os.chmod(it.path, 384) /* 0600 */; if (Process.myUid() == 0) Os.chown(it.path, 2000, 2000) }.outputStream().buffered(64 * 1024).also {
             spool = it
-            it.write(Wire.pack(Wire.INFO, JSONObject().put("session", session).put("rate", rate).put("voip", (active?.rung ?: first).let { it.voip && !it.phone }).put("atMs", (System.nanoTime() - start) / 1_000_000).toString().toByteArray()))
+            it.write(Wire.pack(Wire.INFO, JSONObject().put("session", session).put("rate", rate).put("voip", !phoneCall).put("atMs", ((System.nanoTime() - start) / 1_000_000 - TimelineMixer.LATENCY_MS).coerceAtLeast(0)).toString().toByteArray()))
         }
         s.write(f)
         spooled += f.size
@@ -269,8 +375,7 @@ class Capture(private val sources: Sources, val session: String, private val fir
     fun stop() {
         if (!running) return
         running = false
-        active?.stop()
-        active = null
+        bench.stop()
     }
 
     companion object {

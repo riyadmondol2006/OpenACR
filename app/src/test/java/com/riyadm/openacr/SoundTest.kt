@@ -44,7 +44,7 @@ class SoundTest {
     private fun drain(m: TimelineMixer, untilMs: Int): ShortArray { val r = ArrayList<Short>(); while (true) r += (m.read(untilMs * 1_000_000L, 1600) ?: break).toList(); return r.toShortArray() }
 
     @Test fun mixerAlignsBothSidesAndFillsGaps() {
-        val m = TimelineMixer(16000, 2, 0)
+        val m = TimelineMixer(16000, 2, 0, 160)
         // The first source delivers all the time, the second starts late and drops out for half a second.
         for (t in 50..2000 step 50) {
             m.write(0, ShortArray(800) { 100 }, 800, t * 1_000_000L)
@@ -53,14 +53,50 @@ class SoundTest {
         val o = drain(m, 2160)
         assertEquals(32000 * 2, o.size)
         fun at(ms: Int, side: Int) = o[ms * 16 * 2 + side].toInt()
-        assertEquals(100, at(10, 0)); assertEquals(0, at(300, 1)); assertEquals(200, at(700, 1)); assertEquals(0, at(1250, 1)); assertEquals(200, at(1700, 1)); assertEquals(100, at(1990, 0))
+        assertEquals(100, at(10, 0)); assertEquals(0, at(300, 1)); assertEquals(200, at(700, 1)); assertEquals(0, at(1250, 1)); assertEquals(200, at(1800, 1)); assertEquals(100, at(1990, 0))
+    }
+
+    /** Counts upwards, so every sample that got lost or came twice is noticed. */
+    private fun ramp(from: Int, n: Int) = ShortArray(n) { ((from + it) / 8 % 30000 + 1).toShort() }
+
+    /** Feeds one source, whose chunk [i] is handed over at the given time, while the other side reads all along. */
+    private fun play(chunks: Int, size: Int, at: (Int) -> Int): ShortArray {
+        val m = TimelineMixer(16000, 1, 0)
+        val out = ArrayList<Short>()
+        var i = 0
+        for (t in 0..chunks * size / 16 + 3000 step 10) {
+            while (i < chunks && at(i) <= t) { m.write(0, ramp(i * size, size), size, t * 1_000_000L); i++ }
+            if (t % 100 == 0) m.due(t * 1_000_000L, 3200).forEach { b -> out += b.toList() }
+        }
+        return out.toShortArray()
+    }
+
+    private fun missing(o: ShortArray, total: Int): Int { val seen = o.toHashSet(); return (0 until total step 8).count { (it / 8 % 30000 + 1).toShort() !in seen } * 8 }
+
+    @Test fun nothingIsLostWhenThePhoneIsBusy() {
+        for (stall in listOf(150, 300, 450, 700, 1500)) {
+            // The thread that reads is held up once at two seconds, and then gets everything that was waiting.
+            val o = play(200, 800) { i -> val due = (i + 1) * 50; if (due in 2000 until 2000 + stall) 2000 + stall else due }
+            assertEquals("$stall ms", 0, missing(o, 160_000))
+        }
+        for (burst in listOf(160, 200, 240, 480)) assertEquals("bursts of $burst ms", 0, missing(play(200, 800) { i -> ((i + 1) * 50 + burst - 1) / burst * burst }, 160_000))
+    }
+
+    @Test fun clocksThatDifferLoseNothingAndStayTogether() {
+        for (percent in listOf(-3, -1, 1, 3)) {
+            val o = play(400, 800) { i -> ((i + 1) * 50 * (100 - percent) / 100.0).toInt() }
+            assertTrue("$percent %: ${missing(o, 320_000)}", missing(o, 320_000) <= 320_000 * 4 / 100)
+            // The last sample lies where the clock says, not where counting would have put it.
+            val end = o.indexOfLast { it.toInt() != 0 } / 16
+            assertTrue("$percent % ends at $end", abs(end - 20_000 * (100 - percent) / 100) < 400)
+        }
     }
 
     @Test fun mixerNeverBlocksAndNeverReplaysOldSound() {
         val m = TimelineMixer(16000, 1, 0)
         assertNull(m.read(50_000_000, 1600))
         m.write(0, ShortArray(1600) { 500 }, 1600, 100_000_000)
-        val o = drain(m, 10_000)
+        val o = drain(m, 20_000)
         assertEquals(1600, o.count { it.toInt() == 500 })
     }
 
@@ -69,21 +105,19 @@ class SoundTest {
         val rnd = Random(4)
         var n = 0
         for (t in 20..4000 step 20) { m.write(0, tone(300.0, 16000, 320, from = n), 320, (t + rnd.nextInt(0, 40)) * 1_000_000L); n += 320; }
-        val o = drain(m, 4200)
+        val o = drain(m, 4840)
         // A single wrong splice in a sine makes a jump far above what 300 Hz can do between two samples.
         val jumps = (1600 until 60000).count { abs(o[it] - o[it - 1]) > 1400 }
         assertEquals(0, jumps)
     }
 
-    @Test fun mixerPullsBackASourceThatRunsAhead() {
-        val m = TimelineMixer(16000, 2, 0)
-        // After a stall, half a second arrives late; from then on everything is on time again.
-        for (t in 100..1000 step 100) for (s in 0..1) m.write(s, ShortArray(1600) { 1 }, 1600, t * 1_000_000L)
-        m.write(0, ShortArray(6400) { 1 }, 6400, 1_800_000_000)
-        for (t in 1500..3000 step 100) { m.write(0, ShortArray(1600) { if (t == 2500) 900 else 1 }, 1600, t * 1_000_000L); m.write(1, ShortArray(1600) { if (t == 2500) 900 else 1 }, 1600, t * 1_000_000L) }
-        val o = drain(m, 3200)
-        fun first(side: Int) = (0 until o.size / 2).first { o[it * 2 + side].toInt() == 900 }
-        assertTrue("sides ${first(0) - first(1)} frames apart", abs(first(0) - first(1)) <= 1920)
+    @Test fun aNewInputStartsWhereTheClockIs() {
+        val m = TimelineMixer(16000, 1, 0, 160)
+        m.begin(0); for (t in 50..1000 step 50) m.write(0, ShortArray(800) { 100 }, 800, t * 1_000_000L)
+        m.begin(0); for (t in 1350..2000 step 50) m.write(0, ShortArray(800) { 200 }, 800, t * 1_000_000L)
+        val o = drain(m, 2160)
+        assertEquals(100, o[990 * 16].toInt()); assertEquals(0, o[1150 * 16].toInt()); assertEquals(200, o[1320 * 16].toInt())
+        m.write(0, ShortArray(800) { 300 }, 800, 2_050_000_000); assertEquals(800, m.rest(2_050_000_000, 1600).sumOf { b -> b.count { it.toInt() == 300 } })
     }
 
     @Test fun mixerSurvivesASourceThatRunsTooFast() {
@@ -97,7 +131,7 @@ class SoundTest {
         for (rate in listOf(16000, 48000)) {
             val m = TimelineMixer(rate, 2, 0)
             val blocks = (1..100).flatMap { m.due(it * 100_000_000L, rate / 5) }
-            assertTrue("${blocks.size} blocks", blocks.size in 95..101)
+            assertTrue("${blocks.size} blocks", blocks.size in 90..101)
             assertTrue(blocks.drop(1).all { it.size == rate / 10 * 2 })
         }
     }

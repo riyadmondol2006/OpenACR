@@ -75,9 +75,12 @@ class LadderTest {
         assertTrue("own voice for $waiting ms", waiting > 450_000)
     }
 
-    @Test fun holdDoesNotCostTheMethod() {
-        val s = Sim(phone()) { r, t -> if (t in 30..100 && r != LINE_AND_MIC && !(!r.hearsThem)) zero to zero else voice to voice }.run(200)
-        assertEquals(setOf(LINE_SPLIT), s.path.toSet())
+    @Test fun holdCostsNothing() {
+        // Looking around on hold interrupts nothing with the engine, so it may. What counts is that the voice is there again at once.
+        val s = Sim(phone()) { r, t -> if (t in 30..100) zero to zero else voice to (if (r.hearsThem) voice else zero) }.run(200)
+        assertTrue("heard ${s.heard} of 129", s.heard >= 127)
+        val app = Sim(app()) { _, t -> if (t in 30..70) voice to zero else voice to voice }.run(200)
+        assertEquals("a calling app is left alone", listOf(APP_AND_MIC), app.path.distinct())
     }
 
     @Test fun lineThatDiesForOneSideIsNoticed() {
@@ -106,7 +109,7 @@ class LadderTest {
 
     @Test fun lineRefusedBetweenCallsIsTriedDuringOne() {
         val o = Ladder.learned(Ladder.order(true, false, true, true, 35), emptyMap(), emptyMap())
-        assertEquals(SHELL_MIC, o[0])
+        assertEquals("app sound hears calls over Wi-Fi, so it comes first", listOf(APP_AND_MIC, APP_WIDE_AND_MIC, SHELL_MIC), o.take(3))
         val s = Sim(Ladder(o, true)) { r, _ -> voice to (if (r == LINE_SPLIT || !r.hearsThem) voice else zero) }.run(120)
         assertEquals(LINE_SPLIT, s.l.current)
     }
@@ -125,10 +128,11 @@ class LadderTest {
 
     @Test fun unlikelyMethodsGetOneChanceEach() {
         val l = Ladder(Ladder.order(true, false, true, true, 35), true)
-        val s = Sim(l) { r, _ -> voice to (if (r.hearsThem) zero else voice) }.run(24)
-        var opens = 0
-        while (l.current.hearsThem && opens < 20) { l.failed("refused"); opens++ }
-        assertEquals(4, opens); assertEquals(SHELL_MIC, l.current)
+        val s = Sim(l) { r, _ -> voice to (if (r.hearsThem) zero else voice) }
+        val opens = HashMap<Rung, Int>()
+        while (l.current.hearsThem && opens.values.sum() < 40) { opens.merge(l.current, 1, Int::plus); l.failed("refused") }
+        assertEquals(SHELL_MIC, l.current)
+        assertTrue("$opens", opens.filterKeys { it.line }.values.all { it == 1 })
         s.run(300); assertEquals(SHELL_MIC, l.current)
     }
 
@@ -166,12 +170,95 @@ class LadderTest {
 
     @Test fun microphoneNeverOvertakesALine() {
         val o = Ladder.order(true, true, true, true, 35)
-        assertEquals(LINE_SPLIT, o[0]); assertTrue(APP_AND_MIC !in o)
+        assertEquals(LINE_SPLIT, o[0]); assertTrue("a phone call can run over Wi-Fi", APP_AND_MIC in o)
         val l = Ladder.learned(o, mapOf("vr" to 20, "shell_mic" to 20, "line_mix" to 2), mapOf("line_split" to 9))
-        assertEquals(LINE_MIX, l[0]); assertEquals(LINE_SPLIT, l[3]); assertEquals(SHELL_MIC, l[4])
+        assertEquals(LINE_MIX, l[0]); assertTrue(l.indexOf(LINE_SPLIT) < l.indexOf(SHELL_MIC)); assertEquals(l.count { it.hearsThem }, l.indexOf(SHELL_MIC))
         assertEquals(o, Ladder.learned(o, emptyMap(), emptyMap()))
-        assertEquals(APP_AND_MIC, Ladder.order(false, true, true, true, 35)[0])
+        assertEquals(APP_AND_MIC, Ladder.order(false, true, true, true, 35)[0]); assertTrue(Ladder.order(false, true, true, true, 35).none { it.line })
         assertTrue(Ladder.order(true, true, true, false, 35).none { it.shell }); assertEquals(Rung.VOICE_CALL, Ladder.order(true, false, false, false, 27)[0])
+    }
+
+    @Test fun diallingDoesNotCostTheBestMethod() {
+        // As on the Pixel 6: nothing on the line for seven seconds, whichever way it is opened. Afterwards every way works.
+        val l = Ladder(Ladder.order(true, true, true, true, 37), true)
+        val s = Sim(l) { r, t -> hiss to (if (t >= 7 && r.hearsThem) voice else zero) }.run(60)
+        assertEquals(LINE_SPLIT, l.current); assertTrue("heard ${s.heard}", s.heard >= 52)
+        // On a phone where only the stereo way works, the second look costs little, and is remembered.
+        val p = Ladder(Ladder.order(true, true, true, true, 37), true)
+        val q = Sim(p) { r, t -> hiss to (if (t >= 7 && r == LINE_STEREO) voice else zero) }.run(60)
+        assertEquals(LINE_STEREO, p.current); assertTrue("heard ${q.heard}, ${q.path}", q.heard >= 37)
+        assertEquals(mapOf(LINE_STEREO to true, LINE_SPLIT to false), Ladder.verdicts(p.scores, true).filterKeys { it == LINE_STEREO || it == LINE_SPLIT })
+        assertEquals(LINE_STEREO, Ladder.learned(Ladder.order(true, true, true, true, 37), mapOf("line_stereo" to 1), mapOf("line_split" to 1))[0])
+    }
+
+    @Test fun aSilentLineNeverCostsTheMicrophoneTwice() {
+        // The line opens but has nothing, for ten minutes of talking. The microphone may be closed once, for a moment, and never again.
+        val l = Ladder(Ladder.order(true, true, true, true, 35), true)
+        var closed = 0; var t = 0
+        repeat(6000) { if (!l.current.smooth) closed++; l.observe(if (t++ % 20 < 14) voice else hiss, zero, 100, false, false, true) }
+        assertTrue("closed for $closed tenths", closed in 1..40)
+        assertEquals(false, Ladder.verdicts(l.scores, true)[Rung.LINE_ALONE])
+        assertFalse(Rung.LINE_ALONE in Ladder.learned(Ladder.order(true, true, true, true, 35), emptyMap(), mapOf("line_alone" to 2)))
+    }
+
+    @Test fun provenMethodIsGivenTimeToDial() {
+        val o = Ladder.order(true, true, true, true, 37)
+        val s = Sim(Ladder(o, true, trusted = setOf(LINE_SPLIT))) { r, t -> hiss to (if (t >= 12 && r.hearsThem) voice else zero) }.run(60)
+        assertEquals("never left", listOf(LINE_SPLIT), s.path); assertEquals(48, s.heard)
+        // After an update of the phone it no longer works. That is found out too.
+        assertEquals(LINE_AND_MIC, Sim(Ladder(o, true, trusted = setOf(LINE_SPLIT))) { r, _ -> hiss to (if (r == LINE_AND_MIC) voice else zero) }.run(40).l.current)
+    }
+
+    @Test fun secondLookWaitsForAPause() {
+        // The person speaks for four seconds at a time. While a word is spoken nothing is tried out.
+        val l = Ladder(Ladder.order(true, true, true, true, 37), true)
+        repeat(700) { t -> val talks = t >= 70 && t % 50 < 40; val before = l.current; val to = l.observe(hiss, if (t < 70) zero else if (talks) voice else hiss, 100, false, false); if (to != null && t > 70) assertFalse("$before to $to in the middle of a word", talks) }
+        assertEquals(LINE_SPLIT, l.current)
+    }
+
+    @Test fun twoInputsWithOneSoundAreGivenUp() {
+        val l = Ladder(Ladder.order(true, true, true, true, 35), true)
+        repeat(50) { l.observe(voice, voice, 100, false, false, false, l.current == LINE_SPLIT && it > 20) }
+        assertEquals(LINE_AND_MIC, l.current); assertEquals(false, Ladder.verdicts(l.scores, true)[LINE_SPLIT] ?: false)
+    }
+
+    @Test fun ringingToneBesideASilentLineProvesNothing() {
+        // The phone plays the ringing tone itself for 15 seconds. Only the line opened in stereo has the call afterwards.
+        val l = Ladder(Ladder.order(true, true, true, true, 35), true)
+        var heard = 0; var t = 0; val used = HashSet<Rung>()
+        repeat(600) {
+            val line = l.current == LINE_STEREO && t >= 150
+            if (line) heard++; used += l.current
+            l.observe(voice, if (line || t < 150 && l.current.smooth) voice else zero, 100, false, false, !line)
+            t++
+        }
+        assertEquals(LINE_STEREO, l.current); assertTrue("heard ${heard / 10} of 45", heard >= 330)
+        assertEquals(true, Ladder.verdicts(l.scores, true)[LINE_STEREO]); assertTrue(Ladder.verdicts(l.scores, true)[LINE_SPLIT] != true)
+    }
+
+    @Test fun callOverWifiKeepsMicrophoneAndAppSoundOpen() {
+        // Rings for a minute and a half without a sound anywhere. Whoever answers must be heard from the first word.
+        val l = Ladder(Ladder.order(true, true, true, true, 35), true).apply { overNet = true }
+        repeat(900) { l.observe(hiss, zero, 100, false, false, true); assertTrue("${l.current}", l.current.smooth) }
+        val refused = Ladder(Ladder.order(true, true, true, true, 35), true)
+        repeat(900) { refused.observe(hiss, zero, 100, false, false, true); while (refused.current.line) refused.failed("refused"); assertTrue("${refused.current}", refused.current.smooth) }
+    }
+
+    @Test fun lateFirstWordInAnAppStaysWithTheBetterSound() = assertEquals(listOf(APP_AND_MIC), Sim(app()) { _, t -> voice to (if (t >= 9) voice else zero) }.run(60).path)
+
+    @Test fun phoneThatShowsEveryChangeIsLeftInPeace() {
+        val s = Sim(Ladder(Ladder.order(true, true, false, true, 30), true, slow = true)) { _, t -> hiss to (if (t >= 40) voice else zero) }.run(120)
+        assertTrue("${s.path.size - 1} changes", s.path.size <= 5)
+    }
+
+    @Test fun shortCallsFindTheirMethodInSeconds() {
+        // Whichever way of opening the line works, a call of 25 seconds has most of it, and your own voice all the way.
+        for (works in listOf(LINE_SPLIT, LINE_STEREO, LINE_AND_MIC, LINE_MIX)) {
+            val s = Sim(Ladder(Ladder.order(true, true, true, true, 35), true)) { r, _ -> voice to (if (r == works) voice else zero) }.run(18)
+            assertEquals(works, s.l.current); assertTrue("$works after ${18 - s.heard} s", s.heard >= 7)
+        }
+        val net = Ladder(Ladder.order(true, true, true, true, 35), true).apply { overNet = true }
+        assertEquals("over the internet app sound goes before other ways to open the line", APP_WIDE_AND_MIC, Sim(net) { r, _ -> voice to (if (r == APP_WIDE_AND_MIC) voice else zero) }.run(12).l.current)
     }
 
     @Test fun onlyRealEvidenceIsRemembered() {

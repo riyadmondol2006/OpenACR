@@ -671,4 +671,6 @@
     <string name="t_at_the_ear">At the ear</string>
     <string name="t_without_the_engine_2">without the engine</string>
     <string name="t_opens_github_with_facts_about_the">Opens GitHub with facts about the phone filled in, nothing about your calls</string>
+    <string name="t_phone_line_alone">Phone line alone</string>
+    <string name="t_phone_calls_over_wi_fi">Phone calls over Wi-Fi</string>
 </resources>

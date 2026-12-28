@@ -10,8 +10,8 @@
 
 - **Both sides, each on its own channel.** Phone calls come straight from the phone line. In calling apps the other person's voice comes from the app's own
   sound and yours from the microphone. If one voice is too quiet, you can make only that one louder.
-- **Finds the best method by itself.** It listens to what it records. If a method turns out to be silent, it changes to another one during the call and
-  remembers what works on your phone.
+- **Finds the best method by itself.** It listens to the phone line, app sound and the microphone at the same time and takes whatever carries a voice, so
+  Wi-Fi Calling works too. What suits your phone best is remembered.
 - **Does not lose recordings.** The sound is on disk within half a second. If the app is closed, crashes or the battery runs out, the recording is put together
   again later. A silent or one-sided recording is reported right after the call, and calls that were missed are found in the call log.
 - **Stays fast.** Tested with 100,000 recordings: opens in a fifth of a second and scrolls smoothly.
