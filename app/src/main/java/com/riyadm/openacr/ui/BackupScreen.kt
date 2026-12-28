@@ -1,6 +1,7 @@
 package com.riyadm.openacr.ui
 
 import com.riyadm.openacr.R
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import android.content.Intent
 import android.net.Uri
@@ -51,6 +52,7 @@ import com.riyadm.openacr.backup.OAuth
 import com.riyadm.openacr.backup.Type
 import com.riyadm.openacr.data.Target
 import com.riyadm.openacr.util.Secrets
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -60,7 +62,7 @@ private fun icon(t: Type) = when (t) { Type.EMAIL -> Icons.Rounded.Email; Type.F
 fun BackupScreen(back: () -> Unit) {
     val p = Graph.prefs
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val scope = LocalMainScope.current
     val snack = LocalSnack.current
     val targets by remember { Graph.db.misc().targets() }.collectAsStateWithLifecycle(emptyList())
     val progress by Graph.backups.progress.collectAsStateWithLifecycle()
@@ -68,8 +70,10 @@ fun BackupScreen(back: () -> Unit) {
     val drop by p.backupDeleteLocal.state()
     var add by remember { mutableStateOf<Type?>(null) }
     var edit by remember { mutableStateOf<Target?>(null) }
+    var again by remember { mutableStateOf<Target?>(null) }
     var ask by remember { mutableStateOf(false) }
     var warn by remember { mutableStateOf(false) }
+    val noPicker = stringResource(R.string.t_this_phone_has_no_app_for)
     val keep = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
     val folder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u ->
         if (u != null) scope.launch {
@@ -86,31 +90,33 @@ fun BackupScreen(back: () -> Unit) {
                     targets.forEachIndexed { i, t ->
                         if (i > 0) Divide()
                         val n by remember(t.id) { Graph.db.misc().uploaded(t.id) }.collectAsStateWithLifecycle(0)
-                        Item(t.title, t.lastError?.let { stringResource(R.string.t_problem_x, it) } ?: if (!t.enabled) stringResource(R.string.t_paused) else stringResource(R.string.t_x_recordings_copied, n), icon(Type.of(t.type)), if (t.lastError != null) voices.warn else voices.good, onClick = { edit = t })
+                        Item(t.title, t.lastError?.let { stringResource(R.string.t_problem_x, it) } ?: if (!t.enabled) stringResource(R.string.t_paused) else pluralStringResource(R.plurals.copied, n, n), icon(Type.of(t.type)), if (t.lastError != null) voices.warn else voices.good, onClick = { edit = t })
                     }
                 }
             }
-            item { Button({ Graph.backups.enqueue(true) }, enabled = progress == null) { Text(stringResource(R.string.t_back_up_now)) } }
+            item { Button({ Graph.backups.enqueue(now = true) }, enabled = progress == null) { Text(stringResource(R.string.t_back_up_now)) } }
         }
         item {
             Group(stringResource(R.string.t_add_a_backup)) {
                 Type.entries.forEachIndexed { i, t ->
                     if (i > 0) Divide()
-                    Item(t.title, when (t) { Type.FOLDER -> stringResource(R.string.t_a_memory_card_a_usb_stick); Type.EMAIL -> stringResource(R.string.t_sends_each_recording_as_an_attachment); else -> null }, icon(t), onClick = { if (t == Type.FOLDER) folder.launch(null) else add = t })
+                    Item(t.title, when (t) { Type.FOLDER -> stringResource(R.string.t_a_memory_card_a_usb_stick); Type.EMAIL -> stringResource(R.string.t_sends_each_recording_as_an_attachment); else -> null }, icon(t), onClick = { if (t != Type.FOLDER) add = t else runCatching { folder.launch(null) }.onFailure { scope.launch { snack.showSnackbar(noPicker) } } })
                 }
             }
         }
         item {
             Group(stringResource(R.string.t_how)) {
-                Toggle(stringResource(R.string.t_use_mobile_data_too), stringResource(R.string.t_otherwise_only_on_wi_fi), p.backupCellular); Divide()
+                Toggle(stringResource(R.string.t_use_mobile_data_too), stringResource(R.string.t_otherwise_only_on_wi_fi), p.backupCellular) { Graph.backups.enqueue(changed = true) }; Divide()
                 Toggle(stringResource(R.string.t_file_names_start_with_the_date), null, p.backupDateFirst); Divide()
                 Toggle(stringResource(R.string.t_encrypt_before_uploading), stringResource(R.string.t_only_someone_with_your_passphrase_can), encrypt) { on -> if (on) ask = true else p.backupEncrypt.value = false }; Divide()
                 Toggle(stringResource(R.string.t_remove_from_phone_after_backup), stringResource(R.string.t_they_wait_in_the_trash_first), drop) { on -> if (on) warn = true else p.backupDeleteLocal.value = false }
             }
         }
     }
-    add?.let { t -> TargetSheet(t, { add = null }) { title, c -> Graph.backups.save(Target(type = t.id, title = title, config = ""), c); add = null; Graph.backups.enqueue() } }
-    edit?.let { t -> EditSheet(t, { edit = null }) { m -> scope.launch { snack.showSnackbar(m) } } }
+    add?.let { t -> TargetSheet(t, null, { add = null }) { title, c -> Graph.backups.save(Target(type = t.id, title = title, config = ""), c); add = null; Graph.backups.enqueue() } }
+    // Passwords change and sign-ins expire. What was already copied stays known.
+    again?.let { t -> TargetSheet(Type.of(t.type), Graph.backups.config(t), { again = null }) { _, c -> Graph.backups.save(Graph.db.misc().target(t.id)!!.copy(lastError = null), c); again = null; Graph.backups.enqueue() } }
+    edit?.let { t -> EditSheet(t, { edit = null }, { edit = null; again = t }) { m -> scope.launch { snack.showSnackbar(m) } } }
     if (ask) { var a by remember { mutableStateOf("") }; Ask(stringResource(R.string.t_passphrase), stringResource(R.string.t_write_it_down_somewhere_safe_without), stringResource(R.string.t_save), { ask = false }, enabled = a.length >= 8, extra = { OutlinedTextField(a, { a = it }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.t_at_least_8_characters)) }, singleLine = true) }) { p.backupPassphrase.value = Secrets.seal(a); p.backupEncrypt.value = true; ask = false } }
     if (warn) Ask(stringResource(R.string.t_remove_recordings_from_the_phone), stringResource(R.string.t_after_a_recording_is_at_every), stringResource(R.string.t_remove), { warn = false }, danger = true) { p.backupDeleteLocal.value = true; warn = false }
 }
@@ -118,12 +124,13 @@ fun BackupScreen(back: () -> Unit) {
 private class Field(val key: String, val label: String, val secret: Boolean = false, val number: Boolean = false, val start: String = "", val lines: Int = 1)
 
 @Composable
-private fun TargetSheet(t: Type, close: () -> Unit, save: suspend (String, JSONObject) -> Unit) {
+private fun TargetSheet(t: Type, old: JSONObject?, close: () -> Unit, save: suspend (String, JSONObject) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val v = remember { mutableStateMapOf<String, String>() }
-    var tls by remember { mutableStateOf(true) }
+    val v = remember { mutableStateMapOf<String, String>().apply { old?.let { o -> for (k in listOf("url", "host", "port", "user", "path", "to", "clientId")) o.optString(k).ifEmpty { null }?.let { put(k, it) } } } }
+    var tls by remember { mutableStateOf(old?.optBoolean("tls", true) ?: true) }
     var busy by remember { mutableStateOf(false) }
+    var job by remember { mutableStateOf<Job?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val oauth = t == Type.DRIVE || t == Type.DROPBOX || t == Type.ONEDRIVE
     val built = remember { OAuth.of(t, JSONObject())?.clientId?.isNotBlank() == true }
@@ -136,7 +143,7 @@ private fun TargetSheet(t: Type, close: () -> Unit, save: suspend (String, JSONO
         Type.DRIVE -> if (built) emptyList() else listOf(Field("clientId", stringResource(R.string.t_client_id)), Field("clientSecret", stringResource(R.string.t_client_secret), secret = true))
         else -> if (built) emptyList() else listOf(Field("clientId", if (t == Type.DROPBOX) stringResource(R.string.t_app_key) else stringResource(R.string.t_client_id)))
     }
-    ModalBottomSheet({ if (!busy) close() }, sheetState = rememberModalBottomSheetState(true)) {
+    ModalBottomSheet({ job?.cancel(); close() }, sheetState = rememberModalBottomSheetState(true)) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(24.dp, 0.dp, 24.dp, 24.dp).navigationBarsPadding(), Arrangement.spacedBy(12.dp)) {
             Text(t.title, style = MaterialTheme.typography.titleLarge)
             if (oauth && !built) Text(stringResource(R.string.t_this_build_has_no_sign_in, t.title, OAuth.REDIRECT), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -152,15 +159,17 @@ private fun TargetSheet(t: Type, close: () -> Unit, save: suspend (String, JSONO
             error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
             Button({
                 busy = true; error = null
-                scope.launch {
+                job = scope.launch {
                     try {
                         val c = JSONObject()
+                        // The server's remembered identity stays, so a changed password cannot be handed to an impostor.
+                        old?.optString("hostKey")?.ifEmpty { null }?.let { if (v["host"] == old.optString("host")) c.put("hostKey", it) }
                         for (f in fields) (v[f.key] ?: f.start).trim().ifEmpty { null }?.let { if (f.number) c.put(f.key, it.toInt()) else c.put(f.key, it) }
                         if (t == Type.FTP) c.put("tls", tls)
                         if (oauth) { val o = OAuth.of(t, c)!!; val got = o.signIn(done) { u -> ctx.startActivity(Intent(Intent.ACTION_VIEW, u).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }; got.keys().forEach { k -> c.put(k, got.get(k)) } }
                         val final = Graph.backups.test(t, c)
                         save(when (t) { Type.WEBDAV -> Uri.parse(c.getString("url")).host ?: t.title; Type.FTP, Type.SFTP -> c.getString("host"); Type.EMAIL -> c.optString("to").ifBlank { c.getString("user") }; else -> t.title }, final)
-                    } catch (e: Exception) { error = e.message ?: e.javaClass.simpleName } finally { busy = false }
+                    } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { error = e.message ?: e.javaClass.simpleName } finally { busy = false }
                 }
             }, enabled = !busy) { if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Text(if (oauth) stringResource(R.string.t_sign_in) else stringResource(R.string.t_test_and_save)) }
         }
@@ -168,11 +177,11 @@ private fun TargetSheet(t: Type, close: () -> Unit, save: suspend (String, JSONO
 }
 
 @Composable
-private fun EditSheet(t: Target, close: () -> Unit, say: (String) -> Unit) {
-    val scope = rememberCoroutineScope()
+private fun EditSheet(t: Target, close: () -> Unit, again: () -> Unit, say: (String) -> Unit) {
+    val scope = LocalMainScope.current
     val dao = Graph.db.misc()
     var now by remember { mutableStateOf(t) }
-    var step by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    val job by Graph.library.job.collectAsStateWithLifecycle()
     var remove by remember { mutableStateOf(false) }
     val restored = stringResource(R.string.t_x_recordings_restored)
     fun change(n: Target) { now = n; scope.launch { dao.save(n) } }
@@ -185,9 +194,10 @@ private fun EditSheet(t: Target, close: () -> Unit, say: (String) -> Unit) {
                 Toggle(stringResource(R.string.t_only_starred_recordings), null, now.starredOnly) { change(now.copy(starredOnly = it)) }; Divide()
                 Toggle(stringResource(R.string.t_a_folder_for_each_day), null, now.byDate) { change(now.copy(byDate = it)) }
             }
-            step?.let { (a, b) -> LinearProgressIndicator({ if (b > 0) a.toFloat() / b else 0f }, Modifier.fillMaxWidth()) }
+            job?.let { j -> LinearProgressIndicator({ if (j.total > 0) j.done.toFloat() / j.total else 0f }, Modifier.fillMaxWidth()) }
+            if (Type.of(t.type) != Type.FOLDER) TextButton(again) { Text(stringResource(R.string.t_change_sign_in_or_address)) }
             Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
-                if (Type.of(t.type) != Type.EMAIL) OutlinedButton({ step = 0 to 0; Graph.scope.launch { val m = try { restored.format(Graph.backups.restore(t) { a, b -> step = a to b }) } catch (e: Exception) { e.message ?: "Error" }; step = null; say(m) } }, enabled = step == null) { Text(stringResource(R.string.t_restore_recordings)) }
+                if (Type.of(t.type) != Type.EMAIL) OutlinedButton({ Graph.library.work(say) { p -> restored.format(Graph.backups.restore(t, p)) } }, enabled = job == null) { Text(stringResource(R.string.t_restore_recordings)) }
                 TextButton({ remove = true }) { Text(stringResource(R.string.t_remove), color = MaterialTheme.colorScheme.error) }
             }
         }

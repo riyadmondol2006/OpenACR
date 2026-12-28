@@ -34,6 +34,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -124,18 +125,20 @@ fun MapScreen(back: () -> Unit, open: (Long) -> Unit) {
         zoom = (ln(0.75 / span / tile) / ln(2.0)).coerceIn(2.0, 16.0)
     }
 
-    /** Pins that would overlap are shown as one with a number. */
+    /** Pins that would overlap are shown as one with a number. Worked out once per zoom step, not for every frame. */
+    val step = floor(zoom * 2) / 2
+    val groups = remember(places, step) {
+        val cell = 90 / (tile * 2.0.pow(step))
+        places.orEmpty().groupBy { floor(px(it.lon) / cell).toLong() to floor(py(it.lat) / cell).toLong() }.values.map { l -> Triple(l.sumOf { px(it.lon) } / l.size, l.sumOf { py(it.lat) } / l.size, l) }
+    }
     fun clusters(): List<Pair<Offset, List<Place>>> {
         val w = world()
-        val res = ArrayList<Pair<Offset, MutableList<Place>>>()
-        for (p in places.orEmpty()) {
-            val o = Offset(((px(p.lon) - cx) * w + size.width / 2).toFloat(), ((py(p.lat) - cy) * w + size.height / 2).toFloat())
-            if (o.x < -80 || o.y < -80 || o.x > size.width + 80 || o.y > size.height + 80) continue
-            val near = res.firstOrNull { hypot(it.first.x - o.x, it.first.y - o.y) < 90 }
-            if (near != null) near.second += p else res += o to mutableListOf(p)
+        return groups.mapNotNull { (x, y, l) ->
+            val o = Offset(((x - cx) * w + size.width / 2).toFloat(), ((y - cy) * w + size.height / 2).toFloat())
+            if (o.x < -80 || o.y < -80 || o.x > size.width + 80 || o.y > size.height + 80) null else o to l
         }
-        return res
     }
+    val pins by rememberUpdatedState(::clusters)
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer)) {
         if (places?.isEmpty() == true) Empty(Icons.Rounded.Map, stringResource(R.string.t_no_places_yet), stringResource(R.string.t_turn_on_places_under_privacy_and), Modifier.align(Alignment.Center))
@@ -152,7 +155,7 @@ fun MapScreen(back: () -> Unit, open: (Long) -> Unit) {
                             cy = (ay - (c.y - size.height / 2) / after - pan.y / after).coerceIn(0.0, 1.0)
                         }
                     }
-                    .pointerInput(places) { detectTapGestures(onDoubleTap = { zoom = min(19.0, zoom + 1) }) { t -> clusters().minByOrNull { hypot(it.first.x - t.x, it.first.y - t.y) }?.takeIf { hypot(it.first.x - t.x, it.first.y - t.y) < 70 }?.let { sheet = it.second } } },
+                    .pointerInput(places) { detectTapGestures(onDoubleTap = { zoom = min(19.0, zoom + 1) }) { t -> pins().minByOrNull { hypot(it.first.x - t.x, it.first.y - t.y) }?.takeIf { hypot(it.first.x - t.x, it.first.y - t.y) < 70 }?.let { sheet = it.second } } },
             ) {
                 version.let {}
                 val z = floor(zoom + 0.35).toInt().coerceIn(2, 19)

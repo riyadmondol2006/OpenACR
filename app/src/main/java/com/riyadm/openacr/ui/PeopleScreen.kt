@@ -1,6 +1,7 @@
 package com.riyadm.openacr.ui
 
 import com.riyadm.openacr.R
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import android.app.SearchManager
 import android.content.Intent
@@ -43,7 +44,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,28 +53,50 @@ import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.paging.LoadState
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
+import androidx.paging.PagingData
+import androidx.paging.cachedIn
 import androidx.paging.compose.collectAsLazyPagingItems
 import com.riyadm.openacr.Graph
 import com.riyadm.openacr.data.Contact
 import com.riyadm.openacr.data.Filter
 import com.riyadm.openacr.data.Kind
 import com.riyadm.openacr.data.Names
+import com.riyadm.openacr.data.RecordingRow
 import com.riyadm.openacr.data.Rule
 import com.riyadm.openacr.data.RuleMode
 import com.riyadm.openacr.record.setRule
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.launch
 
+/** Keeps the lists while other screens are open on top, so coming back finds the same place. */
+class PeopleModel : ViewModel() {
+    val query = MutableStateFlow("")
+    val people = query.debounce { if (it.isEmpty()) 0L else 150L }.flatMapLatest { q -> Pager(PagingConfig(50, enablePlaceholders = false)) { Graph.db.recordings().people(q.trim()) }.flow }.cachedIn(viewModelScope)
+}
+
+class PersonModel : ViewModel() {
+    private var flow: Flow<PagingData<RecordingRow>>? = null
+    fun rows(f: Filter) = flow ?: Pager(PagingConfig(60, enablePlaceholders = false)) { Graph.db.recordings().page(f.rows()) }.flow.cachedIn(viewModelScope).also { flow = it }
+}
+
 @Composable
-fun PeopleScreen(go: (String) -> Unit) {
-    var q by rememberSaveable { mutableStateOf("") }
-    val people = remember(q) { Pager(PagingConfig(50, enablePlaceholders = false)) { Graph.db.recordings().people(q.trim()) }.flow }.collectAsLazyPagingItems()
+fun PeopleScreen(go: (String) -> Unit, model: PeopleModel = viewModel()) {
+    val q by model.query.collectAsStateWithLifecycle()
+    val people = model.people.collectAsLazyPagingItems()
     val rules by remember { Graph.db.misc().rules() }.collectAsStateWithLifecycle(emptyList())
     val ctx = LocalContext.current
     Page(stringResource(R.string.t_people), null) {
-        item { OutlinedTextField(q, { q = it }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.t_name_or_number)) }, singleLine = true, shape = MaterialTheme.shapes.large) }
-        item { Group { Item(stringResource(R.string.t_rules_for_callers), if (rules.isEmpty()) stringResource(R.string.t_always_never_or_star_person_by) else stringResource(R.string.t_x_people_have_their_own_rule, rules.size), Icons.AutoMirrored.Rounded.Rule, onClick = { go("rules") }) } }
+        item { OutlinedTextField(q, { model.query.value = it }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.t_name_or_number)) }, singleLine = true, shape = MaterialTheme.shapes.large) }
+        item { Group { Item(stringResource(R.string.t_rules_for_callers), if (rules.isEmpty()) stringResource(R.string.t_always_never_or_star_person_by) else pluralStringResource(R.plurals.people_with_rule, rules.size, rules.size), Icons.AutoMirrored.Rounded.Rule, onClick = { go("rules") }) } }
         items(people.itemCount) { i ->
             val p = people[i] ?: return@items
             Row(Modifier.fillMaxWidth().clickable { go(personRoute(p.numberKey, p.name)) }.heightIn(min = 64.dp).padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -82,12 +104,12 @@ fun PeopleScreen(go: (String) -> Unit) {
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text(title(ctx, if (p.appPackage != null) Kind.VOIP else Kind.PHONE, p.name, p.number, p.appPackage), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(stringResource(R.string.t_x_recordings_x, p.calls, ago(ctx, p.lastAt)), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(pluralStringResource(R.plurals.recordings, p.calls, p.calls) + " · " + ago(ctx, p.lastAt), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 when (rules.firstOrNull { it.numberKey == p.numberKey }?.record) { RuleMode.NEVER -> Icon(Icons.Rounded.Block, stringResource(R.string.t_never_recorded), tint = MaterialTheme.colorScheme.onSurfaceVariant); RuleMode.ALWAYS -> Dot(voices.record); else -> {} }
             }
         }
-        if (people.itemCount == 0) item { Empty(Icons.Rounded.Group, stringResource(R.string.t_nobody_here_yet), stringResource(R.string.t_everyone_you_have_a_recording_with)) }
+        if (people.itemCount == 0 && people.loadState.refresh is LoadState.NotLoading) item { Empty(Icons.Rounded.Group, stringResource(R.string.t_nobody_here_yet), stringResource(R.string.t_everyone_you_have_a_recording_with)) }
     }
 }
 
@@ -97,17 +119,16 @@ private fun RuleChoice(mode: RuleMode, pick: (RuleMode) -> Unit) = SingleChoiceS
 }
 
 @Composable
-fun PersonScreen(key: String?, name: String?, back: () -> Unit, open: (Long) -> Unit, go: (String) -> Unit) {
+fun PersonScreen(key: String?, name: String?, back: () -> Unit, open: (Long) -> Unit, go: (String) -> Unit, model: PersonModel = viewModel()) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val clip = LocalClipboard.current
-    val f = remember { Filter(person = key, personName = if (key == null) name else null) }
-    val rows = remember { Pager(PagingConfig(60, enablePlaceholders = false)) { Graph.db.recordings().page(f.rows()) }.flow }.collectAsLazyPagingItems()
+    val rows = remember { model.rows(Filter(person = key, personName = if (key == null) name else null, nobody = key == null && name == null)) }.collectAsLazyPagingItems()
     val rule by remember { Graph.db.misc().watchRule(key.orEmpty()) }.collectAsStateWithLifecycle(null)
     val first = if (rows.itemCount > 0) rows.peek(0) else null
     val number = first?.number
     val contact by produceState<Contact?>(null, number) { value = Graph.contacts.find(number) }
-    val who = first?.let { title(ctx, it.kind, it.name, it.number, it.appPackage) } ?: name ?: ""
+    val who = if (key == null && name == null) stringResource(R.string.unknown_caller) else first?.let { title(ctx, it.kind, it.name, it.number, it.appPackage) } ?: name ?: ""
     val actions = rememberRowActions()
     fun start(i: Intent) { runCatching { ctx.startActivity(i) } }
     Page(who, back) {

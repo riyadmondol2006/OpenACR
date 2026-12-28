@@ -69,7 +69,7 @@ object Audio {
     }
 
     /** Works out the outline of a recording that came without one, such as an imported file. */
-    fun outline(uri: String): Pair<ByteArray, Int> {
+    fun outline(uri: String, wanted: () -> Boolean = { true }): Pair<ByteArray, Int> {
         var p: Peaks? = null
         var chans = 1
         var peak = IntArray(2)
@@ -80,7 +80,7 @@ object Audio {
                 for (k in 0 until chans) { val a = Math.abs(s[i + k].toInt()); if (a > peak[k]) peak[k] = a }
                 if (++n >= rate / 10) { for (k in 0 until chans) pk.add(peak[k]); peak = IntArray(2); n = 0 }
             }
-            true
+            wanted()
         }
         return (p?.toByteArray() ?: ByteArray(0)) to chans
     }

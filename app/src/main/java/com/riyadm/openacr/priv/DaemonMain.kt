@@ -18,7 +18,8 @@ import kotlin.system.exitProcess
 
 /** Entry point when the daemon is started by root or by the paired wireless debugging connection. */
 object DaemonMain {
-    const val PROCESS = "openacr_daemon"
+    /** One per installation, so engines of different phone users leave each other alone. */
+    private fun name(uid: Int) = "openacr_daemon_$uid"
 
     @SuppressLint("PrivateApi")
     @JvmStatic
@@ -28,7 +29,7 @@ object DaemonMain {
             val uid = args[1].toInt()
             val version = args[2].toInt()
             @Suppress("DEPRECATION") Looper.prepareMainLooper()
-            replaceOlder()
+            replaceOlder(name(uid))
             val daemon = RecorderDaemon(pkg, uid, version)
             val announce = {
                 val i = Intent(DaemonReceiver.ACTION).setPackage(pkg).addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
@@ -50,13 +51,13 @@ object DaemonMain {
     /** Changes with every installation, so a daemon can be told apart from one of an earlier build. */
     fun version(p: PackageInfo) = (p.lastUpdateTime / 1000).toInt()
 
-    private fun replaceOlder() {
+    private fun replaceOlder(mine: String) {
         val me = Process.myPid()
         File("/proc").listFiles()?.forEach { d ->
             val pid = d.name.toIntOrNull() ?: return@forEach
             if (pid == me) return@forEach
             val name = runCatching { File(d, "cmdline").readBytes().takeWhile { it != 0.toByte() }.toByteArray().decodeToString() }.getOrNull()
-            if (name == PROCESS) Process.killProcess(pid)
+            if (name == mine) Process.killProcess(pid)
         }
     }
 
@@ -64,7 +65,7 @@ object DaemonMain {
     fun command(ctx: Context): String = ctx.packageManager.getPackageInfo(ctx.packageName, 0).let { command(it.applicationInfo!!.sourceDir, ctx.packageName, ctx.applicationInfo.uid, version(it)) }
 
     fun command(apk: String, pkg: String, uid: Int, version: Int): String {
-        val run = "CLASSPATH='$apk' setsid app_process /system/bin --nice-name=$PROCESS ${DaemonMain::class.java.name} $pkg $uid $version"
+        val run = "CLASSPATH='$apk' setsid app_process /system/bin --nice-name=${name(uid)} ${DaemonMain::class.java.name} $pkg $uid $version"
         return "for g in /sys/fs/cgroup /dev/cg2_bpf /acct /dev/memcg/apps; do echo $$ > \$g/cgroup.procs; done 2>/dev/null; $run </dev/null >/dev/null 2>&1 & sleep 0.2; echo openacr-started"
     }
 }

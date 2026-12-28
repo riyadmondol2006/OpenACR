@@ -25,7 +25,8 @@ Repository secret: `DROPBOX_APP_KEY`
 ## OneDrive
 
 1. [Microsoft Entra admin centre](https://entra.microsoft.com/): *App registrations › New registration*, accounts in any directory and personal accounts.
-2. *Authentication › Add a platform › Mobile and desktop applications*, with the address above. Allow public client flows.
+2. *Authentication › Add a platform › Mobile and desktop applications*, and allow public client flows. The page refuses the address above, so open
+   *Manifest* and add `"http://127.0.0.1:53682/"` to the reply addresses of type `InstalledClient` (`publicClient.redirectUris`).
 3. *API permissions*: `Files.ReadWrite.AppFolder`, `offline_access`. Note the application (client) ID.
 
 Repository secret: `ONEDRIVE_CLIENT_ID`

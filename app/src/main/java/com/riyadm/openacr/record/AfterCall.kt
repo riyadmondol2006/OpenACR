@@ -12,6 +12,7 @@ import com.riyadm.openacr.data.Kind
 import com.riyadm.openacr.data.Recording
 import com.riyadm.openacr.data.Rule
 import com.riyadm.openacr.data.RuleMode
+import com.riyadm.openacr.priv.Privileged
 import com.riyadm.openacr.ui.duration
 import com.riyadm.openacr.ui.overlay.Overlay
 import com.riyadm.openacr.ui.title
@@ -39,7 +40,13 @@ class AfterCall(private val ctx: Context) {
 
     /** Says so at once when a recording is not what it should be, instead of leaving it to be found out weeks later. */
     private fun warn(r: Recording) {
-        val text = when (r.health) { Health.SILENT -> R.string.warn_silent; Health.ONE_SIDED -> R.string.warn_one_sided; else -> return }
+        val text = when (r.health) {
+            Health.SILENT -> R.string.warn_silent
+            Health.ONE_SIDED -> R.string.warn_one_sided
+            // Expected without the engine. With it, something kept it from working.
+            Health.MIC_ONLY -> if (Privileged.method != null) R.string.warn_mic_only else return
+            else -> return
+        }
         Graph.log.add("warning", ctx.getString(text), r.id)
         Notifications.show(ctx, Notifications.ID_ATTENTION, Notifications.builder(ctx, Notifications.ATTENTION).setContentTitle(ctx.getString(R.string.warn_title, title(ctx, r.kind, r.name, r.number, r.appPackage)))
             .setContentText(ctx.getString(text)).setStyle(androidx.core.app.NotificationCompat.BigTextStyle().bigText(ctx.getString(text) + " " + ctx.getString(R.string.warn_next))).setAutoCancel(true).setContentIntent(Notifications.open(ctx, "health")).build())

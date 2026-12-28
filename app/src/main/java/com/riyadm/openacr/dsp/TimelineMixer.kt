@@ -25,7 +25,8 @@ class TimelineMixer(private val rate: Int, private val sources: Int, private val
         if (length <= 0 || length > cap) return
         val expected = frameAt(endNs) - length
         val at = writePos[source]
-        val start = if (at < 0 || abs(expected - at) > resyncAt) expected.coerceAtLeast(maxOf(at, 0)) else at
+        // Late or early by more than a moment: put the source back where the clock says it belongs.
+        val start = if (at < 0 || abs(expected - at) > resyncAt) expected.coerceAtLeast(readPos) else at
         val r = ring[source]
         // Silence for whatever was skipped, since the ring still holds old audio there.
         if (at in 0 until start) for (i in maxOf(at, start - cap) until start) r[(i % cap).toInt()] = 0
@@ -44,6 +45,7 @@ class TimelineMixer(private val rate: Int, private val sources: Int, private val
         // After a long sleep, go on with the oldest sound the rings still hold.
         val from = maxOf(readPos, writePos.max() - cap)
         val n = minOf(maxFrames.toLong(), frameAt(nowNs) - latency - from).toInt()
+        if (n <= 0) return null
         val out = ShortArray(n * sources)
         for (s in 0 until sources) {
             val end = writePos[s]

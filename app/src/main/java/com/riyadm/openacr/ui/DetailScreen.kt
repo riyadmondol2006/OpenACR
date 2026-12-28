@@ -15,6 +15,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -76,6 +81,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -90,9 +96,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.riyadm.openacr.Graph
@@ -101,6 +109,7 @@ import com.riyadm.openacr.data.Health
 import com.riyadm.openacr.data.Kind
 import com.riyadm.openacr.data.Line
 import com.riyadm.openacr.data.Mark
+import com.riyadm.openacr.data.Outline
 import com.riyadm.openacr.data.Recording
 import com.riyadm.openacr.data.RuleMode
 import com.riyadm.openacr.data.Rule
@@ -112,9 +121,15 @@ import com.riyadm.openacr.record.Rung
 import com.riyadm.openacr.record.setRule
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.coroutines.coroutineContext
+
+private val outlining = Mutex()
 
 @Composable
 fun DetailScreen(id: Long, back: (() -> Unit)?, go: (String) -> Unit, gone: () -> Unit) {
@@ -122,9 +137,11 @@ fun DetailScreen(id: Long, back: (() -> Unit)?, go: (String) -> Unit, gone: () -
     val rec by remember(id) { dao.watch(id) }.collectAsStateWithLifecycle(null)
     val marks by remember(id) { dao.marks(id) }.collectAsStateWithLifecycle(emptyList())
     val lines by remember(id) { dao.lines(id) }.collectAsStateWithLifecycle(emptyList())
+    val outline by remember(id) { dao.outline(id) }.collectAsStateWithLifecycle(null)
     val play by Graph.player.state.collectAsStateWithLifecycle()
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
+    // Lives on when this screen is closed, so nothing that was asked for gets lost.
+    val scope = LocalMainScope.current
     val actions = rememberRowActions()
     var sheet by remember { mutableStateOf<String?>(null) }
     var menu by remember { mutableStateOf(false) }
@@ -134,7 +151,11 @@ fun DetailScreen(id: Long, back: (() -> Unit)?, go: (String) -> Unit, gone: () -
     LaunchedEffect(r?.id) {
         if (r == null) return@LaunchedEffect
         if (Graph.player.state.value.id != r.id) Graph.player.load(r, false)
-        if (r.peaks == null) withContext(Dispatchers.IO) { runCatching { Audio.outline(r.uri) }.onSuccess { (p, ch) -> dao.peaks(r.id, p); if (ch != r.channels && r.channels == 2) dao.update(dao.get(r.id)!!.copy(channels = ch, peaks = p)) } }
+        if (!dao.hasOutline(r.id)) withContext(Dispatchers.IO) {
+            // One at a time: leafing through imported recordings must not start a decoder for each.
+            val job = coroutineContext.job
+            outlining.withLock { runCatching { Audio.outline(r.uri) { job.isActive } } }.onSuccess { (p, ch) -> if (job.isActive) { dao.save(Outline(r.id, ch, p)); if (ch < r.channels) dao.channels(r.id, ch) } }
+        }
     }
 
     Scaffold(
@@ -161,7 +182,7 @@ fun DetailScreen(id: Long, back: (() -> Unit)?, go: (String) -> Unit, gone: () -
         snackbarHost = { SnackbarHost(LocalSnack.current) }, containerColor = MaterialTheme.colorScheme.background,
     ) { pad ->
         if (r == null) return@Scaffold
-        Box(Modifier.fillMaxSize(), Alignment.TopCenter) {
+        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)), Alignment.TopCenter) {
             LazyColumn(Modifier.widthIn(max = ReadableWidth).fillMaxSize(), contentPadding = PaddingValues(16.dp, pad.calculateTopPadding(), 16.dp, pad.calculateBottomPadding() + 32.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 item { Header(r, go) }
                 if (r.health == Health.SILENT || r.health == Health.ONE_SIDED) item {
@@ -169,7 +190,7 @@ fun DetailScreen(id: Long, back: (() -> Unit)?, go: (String) -> Unit, gone: () -
                         Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Rounded.Warning, null, tint = voices.warn); Spacer(Modifier.width(12.dp)); Text(if (r.health == Health.SILENT) stringResource(R.string.t_no_voices_were_found_in_this) else stringResource(R.string.t_only_one_side_was_captured_see), style = MaterialTheme.typography.bodyMedium) }
                     }
                 }
-                item { PlayerBlock(r, marks, play) { sheet = it } }
+                item { CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) { PlayerBlock(r, outline, marks, play) { sheet = it } } }
                 item { NoteBlock(r) { sheet = "note" } }
                 if (marks.isNotEmpty()) item {
                     Group(stringResource(R.string.t_marks)) { marks.forEachIndexed { i, m -> if (i > 0) Divide(); Item(m.label.ifEmpty { stringResource(R.string.t_mark_x, i + 1) }, null, Icons.Rounded.Bookmark, voices.record, onClick = { Graph.player.load(r, true, m.posMs.coerceAtLeast(1)) }, end = { Row(verticalAlignment = Alignment.CenterVertically) { Text(duration(m.posMs), style = MaterialTheme.typography.labelLarge.mono); IconButton({ editMark = m }) { Icon(Icons.Rounded.MoreVert, stringResource(R.string.t_edit_mark)) } } }) } }
@@ -203,7 +224,7 @@ private fun Header(r: Recording, go: (String) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Avatar(r.name, r.number, r.kind, 60.dp)
         Spacer(Modifier.width(16.dp))
-        Column(Modifier.weight(1f).clickable(r.numberKey != null || r.name != null && r.kind != Kind.MIC) { go(personRoute(r.numberKey, r.name)) }) {
+        Column(Modifier.weight(1f).clickable(r.kind != Kind.MIC) { go(personRoute(r.numberKey, r.name)) }) {
             Text(who, style = MaterialTheme.typography.headlineSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
             val app = VoipApps.label(ctx, r.appPackage).takeIf { r.kind == Kind.VOIP }
             val way = when (r.direction) { Direction.IN -> stringResource(R.string.t_incoming); Direction.OUT -> stringResource(R.string.t_outgoing); else -> null }
@@ -214,10 +235,11 @@ private fun Header(r: Recording, go: (String) -> Unit) {
 }
 
 fun dial(ctx: Context, number: String) { runCatching { ctx.startActivity(Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", number, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } }
+/** With neither a number nor a name it leads to everyone unknown. */
 fun personRoute(key: String?, name: String?) = "person?" + listOfNotNull(key?.let { "key=${Uri.encode(it)}" }, name?.let { "name=${Uri.encode(it)}" }).joinToString("&")
 
 @Composable
-private fun PlayerBlock(r: Recording, marks: List<Mark>, s: com.riyadm.openacr.play.PlayState, sheet: (String) -> Unit) {
+private fun PlayerBlock(r: Recording, outline: Outline?, marks: List<Mark>, s: com.riyadm.openacr.play.PlayState, sheet: (String) -> Unit) {
     val p = Graph.player
     val scope = rememberCoroutineScope()
     val mine = s.id == r.id
@@ -229,7 +251,7 @@ private fun PlayerBlock(r: Recording, marks: List<Mark>, s: com.riyadm.openacr.p
                 Dot(voices.you); Spacer(Modifier.width(6.dp)); Text(stringResource(R.string.t_you), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.width(16.dp)); Dot(voices.them); Spacer(Modifier.width(6.dp)); Text(stringResource(R.string.t_them), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Waveform(r.peaks, if (r.peaks != null && r.channels == 2) 2 else outlineChannels(r), r.channels == 2, (pos.toFloat() / len).coerceIn(0f, 1f), marks.map { (it.posMs.toFloat() / len).coerceIn(0f, 1f) }, Modifier.fillMaxWidth().height(132.dp).padding(vertical = 10.dp)) { p.load(r, false); p.seek((it * len).toLong()) }
+            Waveform(outline?.data, outline?.channels ?: 1, r.channels == 2, (pos.toFloat() / len).coerceIn(0f, 1f), marks.map { (it.posMs.toFloat() / len).coerceIn(0f, 1f) }, Modifier.fillMaxWidth().height(132.dp).padding(vertical = 10.dp)) { p.load(r, false); p.seek((it * len).toLong()) }
             Row { Text(duration(pos), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge.mono); Text(duration(len), style = MaterialTheme.typography.labelLarge.mono, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             Spacer(Modifier.height(6.dp))
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceEvenly, Alignment.CenterVertically) {
@@ -251,9 +273,6 @@ private fun PlayerBlock(r: Recording, marks: List<Mark>, s: com.riyadm.openacr.p
         }
     }
 }
-
-/** Outlines made while recording hold as many lanes as the file has channels, also when both carry the same sound. */
-private fun outlineChannels(r: Recording): Int { val n = r.peaks?.size ?: return 1; val one = r.durationMs / 100; return if (one > 0 && n > one * 3 / 2) 2 else 1 }
 
 @Composable
 private fun SpeedChip(speed: Float) {
@@ -344,7 +363,7 @@ private fun Facts(r: Recording) {
                 F(stringResource(R.string.t_file), r.fileName)
                 F(stringResource(R.string.t_size), size(ctx, r.sizeBytes) + " · " + r.mime.substringAfter('/').removePrefix("x-"))
                 F(stringResource(R.string.t_recorded_by), method)
-                F(stringResource(R.string.t_sound), when (r.health) { Health.GOOD -> stringResource(R.string.t_both_voices_found); Health.ONE_SIDED -> stringResource(R.string.t_only_one_voice_found); Health.SILENT -> stringResource(R.string.t_no_voices_found); Health.RECOVERED -> stringResource(R.string.t_rescued_after_an_interruption); else -> null })
+                F(stringResource(R.string.t_sound), when (r.health) { Health.GOOD -> stringResource(R.string.t_both_voices_found); Health.ONE_SIDED -> stringResource(R.string.t_only_one_voice_found); Health.SILENT -> stringResource(R.string.t_no_voices_found); Health.RECOVERED -> stringResource(R.string.t_rescued_after_an_interruption); Health.MIC_ONLY -> stringResource(R.string.t_microphone_only_the_other_side_may); else -> null })
             }
         }
     }
@@ -352,14 +371,14 @@ private fun Facts(r: Recording) {
 
 @Composable
 fun rungName(r: Rung) = when (r) {
-    Rung.LINE_SPLIT -> stringResource(R.string.t_phone_line_both_sides_apart); Rung.LINE_AND_MIC -> stringResource(R.string.t_phone_line_and_microphone); Rung.LINE_MIX -> stringResource(R.string.t_phone_line_mixed)
-    Rung.APP_AND_MIC -> stringResource(R.string.t_app_sound_and_microphone); Rung.APP_AND_RAW_MIC -> stringResource(R.string.t_app_sound_and_raw_microphone); Rung.SHELL_MIC -> stringResource(R.string.t_microphone_through_the_engine)
+    Rung.LINE_SPLIT -> stringResource(R.string.t_phone_line_both_sides_apart); Rung.LINE_AND_MIC -> stringResource(R.string.t_phone_line_and_microphone); Rung.LINE_MIX -> stringResource(R.string.t_phone_line_mixed); Rung.LINE_STEREO -> stringResource(R.string.t_phone_line_opened_in_stereo)
+    Rung.APP_AND_MIC -> stringResource(R.string.t_app_sound_and_microphone); Rung.APP_WIDE_AND_MIC -> stringResource(R.string.t_all_app_sound_and_microphone); Rung.SHELL_MIC -> stringResource(R.string.t_microphone_through_the_engine)
     Rung.VOICE_RECOGNITION -> stringResource(R.string.t_microphone_voice_recognition); Rung.VOICE_COMMUNICATION -> stringResource(R.string.t_microphone_voice_communication); Rung.VOICE_CALL -> stringResource(R.string.t_voice_call_source); Rung.MIC -> stringResource(R.string.t_microphone); Rung.UNPROCESSED -> stringResource(R.string.t_microphone_unprocessed)
 }
 
 @Composable
 private fun CallerDialog(r: Recording, close: () -> Unit) {
-    val scope = rememberCoroutineScope()
+    val scope = LocalMainScope.current
     var name by remember { mutableStateOf(r.name.orEmpty()) }
     var number by remember { mutableStateOf(r.number.orEmpty()) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res -> res.data?.data?.let { u -> scope.launch { Graph.contacts.numberOf(u)?.let { (n, who) -> number = n; name = who.orEmpty() } } } }
@@ -373,7 +392,7 @@ private fun CallerDialog(r: Recording, close: () -> Unit) {
 @Composable
 private fun ExportSheet(r: Recording, share: Boolean, close: () -> Unit) {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val scope = LocalMainScope.current
     val snack = LocalSnack.current
     var range by remember { mutableStateOf(0f..r.durationMs.toFloat()) }
     var format by remember { mutableStateOf<Format?>(null) }
@@ -385,13 +404,14 @@ private fun ExportSheet(r: Recording, share: Boolean, close: () -> Unit) {
         busy = 0f
         scope.launch {
             try {
-                val f = format ?: Format.entries.firstOrNull { it != Format.AUTO && it.ext == r.fileName.substringAfterLast('.') && it in Format.supported } ?: Format.M4A
+                // Encoding a second time costs quality, so the same format means the best grade of it.
+                val f = format ?: when (r.fileName.substringAfterLast('.').lowercase()) { "ogg", "opus" -> Format.OPUS; "wav" -> Format.WAV; "flac" -> Format.FLAC; "amr" -> Format.AMR; else -> Format.M4A_HIGH }.takeIf { it in Format.supported } ?: Format.M4A_HIGH
                 val dir = File(ctx.cacheDir, "export").apply { mkdirs(); listFiles()?.forEach { it.delete() } }
                 val base = r.fileName.substringBeforeLast('.')
                 val out = File(dir, "$base.${f.ext}")
                 withContext(Dispatchers.IO) { Audio.export(ctx, r.uri, Audio.ExportOptions(f, range.start.toLong(), if (range.endInclusive >= r.durationMs) Long.MAX_VALUE else range.endInclusive.toLong(), mono), out) { busy = (it.toFloat() / r.durationMs).coerceIn(0f, 1f) } }
                 if (toLibrary) {
-                    Graph.library.publish(out, r.copy(id = 0, uri = "", durationMs = (range.endInclusive - range.start).toLong(), mime = f.mime, sizeBytes = out.length(), peaks = null, transcribed = false, channels = if (mono) 1 else r.channels), f.ext, emptyList(), true)
+                    Graph.library.publish(out, r.copy(id = 0, uri = "", durationMs = (range.endInclusive - range.start).toLong(), mime = f.mime, sizeBytes = out.length(), transcribed = false, channels = if (mono) 1 else r.channels), f.ext, emptyList(), true)
                     close(); snack.showSnackbar(savedText)
                 } else { shareFiles(ctx, listOf(androidx.core.content.FileProvider.getUriForFile(ctx, ctx.packageName + ".files", out)), f.mime); close() }
             } catch (e: Exception) { busy = null; close(); snack.showSnackbar(e.message ?: "Error") }

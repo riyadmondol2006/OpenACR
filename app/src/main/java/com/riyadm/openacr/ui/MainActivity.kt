@@ -22,6 +22,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -50,7 +55,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
@@ -67,8 +75,13 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.riyadm.openacr.Graph
 import com.riyadm.openacr.Keeper
-import com.riyadm.openacr.record.RecordingService
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+
+private const val DICTATE = "com.riyadm.openacr.ui.Dictate"
+
+/** Where work and messages of a screen live on after the screen was left. */
+val LocalMainScope = staticCompositionLocalOf<CoroutineScope> { error("no scope") }
 
 class MainActivity : FragmentActivity() {
     private val route = MutableStateFlow<String?>(null)
@@ -84,10 +97,12 @@ class MainActivity : FragmentActivity() {
                 LaunchedEffect(pin) { if (pin.isEmpty()) window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) else window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) }
                 val onboarded by Graph.prefs.onboarded.state()
                 val open by Lock.open.collectAsStateWithLifecycle()
+                // Unlocking brings back the screen that was open before.
+                val keep = rememberSaveableStateHolder()
                 Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
                     if (!onboarded) Onboarding { Graph.prefs.onboarded.value = true; Graph.keeper.check(); Graph.keeper.schedule(); Graph.prefs.auditedUntil.value = System.currentTimeMillis() }
                     else if (pin.isNotEmpty() && !open) LockScreen()
-                    else {
+                    else keep.SaveableStateProvider("main") {
                         val r by route.collectAsStateWithLifecycle()
                         Main(r) { route.value = null }
                     }
@@ -99,14 +114,20 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); take(intent) }
 
     private fun take(i: Intent?) {
-        if (i?.action == RecordingService.DICTATE) { route.value = "dictate"; return }
-        if (i?.action == "android.service.quicksettings.action.QS_TILE_PREFERENCES") { route.value = "settings"; return }
+        // Android delivers the old intent again when the app is reopened from the list of recent apps.
+        if (i == null || i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        if (i.component?.className == DICTATE) { route.value = "dictate"; return }
+        if (i.action == "android.service.quicksettings.action.QS_TILE_PREFERENCES") { route.value = "settings"; return }
         // The activity is exported, so another app could send a route. Only known ones are followed, and none of them changes anything.
-        val r = i?.getStringExtra("route") ?: return
-        if (r in setOf("health", "about", "playing", "dictate", "settings") || r.matches(Regex("recording/\\d{1,18}"))) route.value = r
+        val r = runCatching { i.getStringExtra("route") }.getOrNull() ?: return
+        if (r in setOf("health", "about", "playing", "settings") || r.matches(Regex("recording/\\d{1,18}"))) route.value = r
     }
 
-    override fun onStart() { super.onStart(); Lock.onStart(); Graph.scope.run { if (Graph.prefs.onboarded.value) Graph.keeper.check() } }
+    /** Every way of opening another app from here passes through this, also file pickers and the browser for signing in. */
+    @Deprecated("Deprecated in Java")
+    override fun startActivityForResult(intent: Intent, requestCode: Int, options: Bundle?) { Lock.leaving(); @Suppress("DEPRECATION") super.startActivityForResult(intent, requestCode, options) }
+
+    override fun onStart() { super.onStart(); Lock.onStart(); if (Graph.prefs.onboarded.value) Graph.keeper.check() }
     override fun onStop() { super.onStop(); if (!isChangingConfigurations) { Lock.onStop(); Graph.player.left() } }
 }
 
@@ -114,8 +135,17 @@ class MainActivity : FragmentActivity() {
 object Lock {
     val open = MutableStateFlow(false)
     private var leftAt = 0L
-    fun onStart() { if (open.value && leftAt > 0 && SystemClock.elapsedRealtime() - leftAt > Graph.prefs.lockAfter.value * 1000L) open.value = false }
-    fun onStop() { leftAt = SystemClock.elapsedRealtime() }
+    private var ownWay = 0L
+
+    /** The app itself is opening a picker or a browser. Coming back from there within three minutes needs no PIN. */
+    fun leaving() { ownWay = SystemClock.elapsedRealtime() }
+    fun onStart() {
+        val away = SystemClock.elapsedRealtime() - leftAt
+        val allowed = maxOf(Graph.prefs.lockAfter.value * 1000L, if (ownWay > 0) 180_000L else 0L)
+        if (open.value && leftAt > 0 && away > allowed) open.value = false
+        ownWay = 0
+    }
+    fun onStop() { leftAt = SystemClock.elapsedRealtime(); if (leftAt - ownWay > 5000) ownWay = 0 }
 }
 
 private enum class Tab(val route: String) { LIBRARY("library"), PEOPLE("people"), HEALTH("health"), SETTINGS("settings") }
@@ -156,15 +186,18 @@ private fun Main(route: String?, taken: () -> Unit) {
         taken()
     }
 
-    CompositionLocalProvider(LocalSnack provides snack) {
+    CompositionLocalProvider(LocalSnack provides snack, LocalMainScope provides rememberCoroutineScope()) {
         Row(Modifier.fillMaxSize()) {
-            if (wide) AnimatedVisibility(tab != null || twoPane) {
+            val rail = wide && (tab != null || twoPane)
+            if (wide) AnimatedVisibility(rail) {
                 NavigationRail(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                     for (t in Tab.entries) NavigationRailItem(tab == t, { nav.top(t) }, { TabIcon(t) }, label = { Text(t.label()) })
                 }
             }
             Column(Modifier.weight(1f)) {
-                Box(Modifier.weight(1f)) { Screens(nav, twoPane, picked, ::openRecording) { picked = 0 } }
+                val bar = !wide && tab != null
+                // The bars at the edges have their own padding. What lies next to them must not add it again.
+                Box(Modifier.weight(1f).let { if (bar) it.consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)) else if (rail) it.consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Start)) else it }) { Screens(nav, twoPane, picked, ::openRecording) { picked = 0 } }
                 if (!wide) AnimatedVisibility(tab != null, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
                     NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                         for (t in Tab.entries) NavigationBarItem(tab == t, { nav.top(t) }, { TabIcon(t) }, label = { Text(t.label(), maxLines = 1) })

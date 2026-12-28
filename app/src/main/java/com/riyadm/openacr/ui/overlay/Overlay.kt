@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -109,7 +110,7 @@ object Overlay {
     private var controls: Window? = null
     private var card: Window? = null
 
-    private fun params(gravity: Int) = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS, PixelFormat.TRANSLUCENT).apply { this.gravity = gravity }
+    private fun params(gravity: Int) = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply { this.gravity = gravity }
 
     fun showControls(ctx: Context) {
         if (controls != null || !Settings.canDrawOverlays(ctx)) return
@@ -138,11 +139,12 @@ private fun Bubble(left: Boolean, drag: (Int) -> Unit) {
     val call by Graph.director.call.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var open by remember { mutableStateOf(false) }
+    val label = stringResource(R.string.t_recording_controls)
     LaunchedEffect(open, live) { if (open) { delay(6000); open = false } }
     val shape = if (left) RoundedCornerShape(0.dp, 28.dp, 28.dp, 0.dp) else RoundedCornerShape(28.dp, 0.dp, 0.dp, 28.dp)
     Surface(color = Ink.copy(alpha = 0.94f), contentColor = Paper, shape = shape, modifier = Modifier.pointerInput(Unit) { detectDragGestures { c, d -> c.consume(); drag(d.y.toInt()) } }) {
         Column(Modifier.padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Row(Modifier.clickable { open = !open }.padding(14.dp, 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.clickable(onClickLabel = label) { open = !open }.heightIn(min = 48.dp).widthIn(min = 48.dp).padding(14.dp, 12.dp), Arrangement.Center, Alignment.CenterVertically) {
                 Dot(if (live != null) Color(0xFFFF6464) else Color(0xFF7E808B), 11.dp)
                 live?.let { l -> val t by produceState(0L, l.since) { while (true) { value = android.os.SystemClock.elapsedRealtime() - l.since; delay(1000) } }; Spacer(Modifier.width(8.dp)); Text(duration(t), style = MaterialTheme.typography.labelLarge.mono) }
             }

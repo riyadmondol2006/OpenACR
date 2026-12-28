@@ -5,7 +5,9 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.MediaRecorder
 import android.speech.tts.TextToSpeech
+import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
 import com.riyadm.openacr.Graph
 import com.riyadm.openacr.R
@@ -42,8 +44,10 @@ class CallDirector(private val ctx: Context) : CallBrain.Out {
         // The rules only need two quick lookups, so recording begins within a few milliseconds.
         main.launch {
             val why = policy().decide(info, facts(info))
-            if (_call.value == null) return@launch
-            if (why == Policy.Why.YES) record(info, ((if (info.kind == Kind.PHONE) prefs.phoneDelay else prefs.voipDelay).value * 1000).toLong())
+            val mark = if (info.kind == Kind.PHONE) Graph.contacts.newestLogId() else 0
+            if (_call.value?.startedAt != info.startedAt) return@launch
+            _call.value = _call.value?.copy(logAfter = mark)
+            if (why == Policy.Why.YES) record(info.copy(logAfter = mark), ((if (info.kind == Kind.PHONE) prefs.phoneDelay else prefs.voipDelay).value * 1000).toLong())
             else { android.util.Log.i("OpenACR", "not recording: $why"); if (why != Policy.Why.OTHER_APP) showControls() }
         }
         main.launch { Graph.contacts.find(info.number)?.name?.let { n -> Graph.brain.current?.takeIf { it.startedAt == info.startedAt }?.let { callChanged(it.copy(name = n)) } } }
@@ -51,7 +55,7 @@ class CallDirector(private val ctx: Context) : CallBrain.Out {
 
     override fun callChanged(info: CallInfo) {
         val before = _call.value ?: return
-        val named = if (info.name == null) info.copy(name = before.name) else info
+        val named = info.copy(name = info.name ?: before.name, logAfter = before.logAfter)
         _call.value = named
         Graph.recorder.update(named)
         if (info.number != null && before.number == null || info.appPackage != before.appPackage) main.launch {
@@ -77,11 +81,20 @@ class CallDirector(private val ctx: Context) : CallBrain.Out {
         main.launch { a.say(Graph.contacts.find(info.number)?.name ?: info.name ?: info.number ?: return@launch) }
     }
 
-    override fun phoneNow(): CallBrain.Phone {
-        if (ctx.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) return CallBrain.Phone.IDLE
+    private val mayAsk get() = ctx.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+
+    override fun phoneNow(): CallBrain.Phone? {
+        if (!mayAsk) return null
         @Suppress("DEPRECATION") @SuppressLint("MissingPermission")
         return when (runCatching { ctx.telephony.callState }.getOrDefault(0)) { TelephonyManager.CALL_STATE_OFFHOOK -> CallBrain.Phone.OFFHOOK; TelephonyManager.CALL_STATE_RINGING -> CallBrain.Phone.RINGING; else -> CallBrain.Phone.IDLE }
     }
+
+    @SuppressLint("MissingPermission")
+    override fun phoneCallNow(): Boolean? = if (!mayAsk) null else runCatching { ctx.getSystemService(TelecomManager::class.java).isInManagedCall }.getOrNull()
+
+    override fun othersRecord() = ctx.audioManager.activeRecordingConfigurations.any { it.clientAudioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION || it.clientAudioSource == MediaRecorder.AudioSource.MIC } && !Graph.recorder.active
+
+    override suspend fun waitingDeclined(since: Long) = Graph.contacts.declined(since, _call.value?.logAfter ?: 0)
 
     override fun audioModeNow() = ctx.audioManager.mode
     override fun isCallApp(pkg: String) = VoipApps.isCallApp(pkg)
@@ -102,6 +115,8 @@ class CallDirector(private val ctx: Context) : CallBrain.Out {
     }
 
     private fun record(info: CallInfo, delayMs: Long) {
+        // A call is worth more than a voice note that is still running. The note is saved.
+        if (Graph.recorder.live.value?.info?.kind == Kind.MIC) Graph.recorder.stop()
         if (!Graph.recorder.start(info, delayMs)) return
         RecordingService.raise(ctx)
         showControls()

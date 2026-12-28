@@ -29,6 +29,7 @@ import com.riyadm.openacr.detect.AudioModeWatch
 import com.riyadm.openacr.detect.CallAccessibilityService
 import com.riyadm.openacr.detect.CallBrain
 import com.riyadm.openacr.detect.VoipApps
+import com.riyadm.openacr.priv.DaemonReceiver
 import com.riyadm.openacr.priv.Privileged
 import com.riyadm.openacr.priv.RecorderDaemon
 import com.riyadm.openacr.util.Notifications
@@ -40,7 +41,9 @@ import kotlin.math.sqrt
  */
 class RecordingService : Service(), SensorEventListener {
     private val main = Handler(Looper.getMainLooper())
-    private val leave = Runnable { if (!needed()) stopSelf() }
+    private var lastStart = 0
+    // Only stops if nobody asked for the service again in the meantime.
+    private val leave = Runnable { if (!needed()) stopSelfResult(lastStart) }
     private var shaking = false
     private var lastShake = 0L
 
@@ -49,7 +52,9 @@ class RecordingService : Service(), SensorEventListener {
     override fun onCreate() { super.onCreate(); self = this; AudioModeWatch.hold(this) }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStart = startId
         front()
+        intent?.let(DaemonReceiver::take)
         when (intent?.action) {
             RecorderDaemon.ACTION_CALL_AUDIO -> Graph.brain.onAudioMode(intent.getIntExtra("mode", 0), intent.getStringExtra("package"), CallBrain.Via.DAEMON)
             TOGGLE -> Graph.director.toggle()
@@ -60,7 +65,7 @@ class RecordingService : Service(), SensorEventListener {
         return START_NOT_STICKY
     }
 
-    private fun needed() = Graph.recorder.active || Graph.director.call.value != null
+    private fun needed() = Graph.recorder.active || Graph.recorder.saving || Graph.director.call.value != null
 
     private fun front() {
         val n = notification()
@@ -95,7 +100,7 @@ class RecordingService : Service(), SensorEventListener {
         } else if (call != null) {
             b.setContentText(getString(R.string.notif_not_recording)).setShowWhen(false)
             b.addAction(R.drawable.ic_record, getString(R.string.record), action(this, TOGGLE))
-        } else b.setContentText(getString(R.string.notif_watching)).setShowWhen(false)
+        } else b.setContentText(getString(if (Graph.recorder.saving) R.string.notif_saving else R.string.notif_watching)).setShowWhen(false)
         return b.build()
     }
 

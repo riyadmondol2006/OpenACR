@@ -26,14 +26,17 @@ abstract class PcmSource {
         protected set
     @Volatile var silenced = false
         protected set
+    /** One of several inputs broke. The rest goes on, but the method has to be opened again. */
+    @Volatile var dead = false
+        protected set
     fun poll(ms: Long): Chunk? = queue.poll(ms, TimeUnit.MILLISECONDS)
     abstract fun close()
     protected fun put(c: Chunk) { if (!queue.offer(c)) { queue.poll(); queue.offer(c) } }
 }
 
 /** Audio captured by the engine that runs with shell rights. Always two channels: you, then them. */
-class DaemonSource(private val daemon: IRecorderDaemon, private val session: String, rung: Rung, rate: Int) : PcmSource() {
-    private val pipe = ParcelFileDescriptor.AutoCloseInputStream(daemon.start(session, rung.id, rate))
+class DaemonSource(private val daemon: IRecorderDaemon, private val session: String, rung: Rung, rate: Int, native: Int = 0) : PcmSource() {
+    private val pipe = ParcelFileDescriptor.AutoCloseInputStream(daemon.start(session, rung.id, rate, native))
     @Volatile private var closed = false
     private val thread = Thread({
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
@@ -42,19 +45,21 @@ class DaemonSource(private val daemon: IRecorderDaemon, private val session: Str
             while (!closed) {
                 val f = Wire.read(s) ?: break
                 if (f.type == Wire.PCM) put(Chunk(f.samples(), 2))
-                else if (f.type == Wire.INFO) JSONObject(f.text()).let { silenced = it.optBoolean("silenced"); if (it.optBoolean("dead")) ended = true }
+                else if (f.type == Wire.INFO) JSONObject(f.text()).let { silenced = it.optBoolean("silenced"); dead = it.optBoolean("dead") }
             }
         } catch (_: Exception) {}
         ended = true
     }, "daemon-pcm").apply { start() }
 
-    fun switch(rung: Rung) { daemon.switchRung(rung.id); queue.clear(); ended = false }
+    fun switch(rung: Rung, native: Int) { dead = false; silenced = false; daemon.switchRung(rung.id, native) }
 
     override fun close() {
-        closed = true
+        // First the end, then the reader: it still gets everything that was on its way.
         runCatching { daemon.stop(session) }
-        thread.join(800)
+        thread.join(1000)
+        closed = true
         runCatching { pipe.close() }
+        thread.join(200)
     }
 }
 
@@ -90,21 +95,27 @@ class MicSource(ctx: Context, rung: Rung, private val rate: Int) : PcmSource() {
     private fun loop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         val buf = ShortArray(rate / 10)
-        val start = System.nanoTime()
+        var start = 0L
         var total = 0L
         var fix: Resampler? = null
-        var checked = false
+        var lastRatio = 0.0
         var n = 0
         while (!closed) {
             val r = record.read(buf, 0, buf.size)
             if (r < 0) break
             if (r == 0) continue
-            total += r
             // A few phones deliver audio at another speed than they claim, which would make voices slow or shrill.
-            if (!checked && total > rate * 8L) {
-                checked = true
-                val real = total * 1e9 / (System.nanoTime() - start)
-                if (abs(real / rate - 1) > 0.04) fix = Resampler(real.roundToInt(), rate)
+            // Measured over eight seconds, and believed only when the next eight say the same.
+            val now = System.nanoTime()
+            if (start == 0L) start = now else if (fix == null) {
+                total += r
+                if (total > rate * 8L) {
+                    val ratio = total * 1e9 / (now - start) / rate
+                    if (abs(ratio - 1) > 0.04 && abs(ratio - lastRatio) < 0.01) fix = Resampler((ratio * rate).roundToInt(), rate)
+                    lastRatio = ratio
+                    total = 0
+                    start = now
+                }
             }
             if (n++ % 10 == 0 && Build.VERSION.SDK_INT >= 29) silenced = runCatching { record.activeRecordingConfiguration?.isClientSilenced }.getOrNull() == true
             put(Chunk(fix?.process(buf, r) ?: buf.copyOf(r), 1))

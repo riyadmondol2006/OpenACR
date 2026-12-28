@@ -48,6 +48,9 @@ object Notifications {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
+    /** Starts a voice note. Goes through a door that is closed to other apps. */
+    fun dictate(ctx: Context): PendingIntent = PendingIntent.getActivity(ctx, 77, Intent(Intent.ACTION_VIEW).setClassName(ctx, "com.riyadm.openacr.ui.Dictate").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+
     fun allowed(ctx: Context) = Build.VERSION.SDK_INT < 33 || ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
     @SuppressLint("MissingPermission")

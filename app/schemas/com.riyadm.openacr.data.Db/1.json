@@ -2,11 +2,11 @@
   "formatVersion": 1,
   "database": {
     "version": 1,
-    "identityHash": "f9939a20398adbb50591e930ad06f198",
+    "identityHash": "e3280e89450bb120a57765043b69bb8f",
     "entities": [
       {
         "tableName": "recordings",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `uri` TEXT NOT NULL, `fileName` TEXT NOT NULL, `kind` TEXT NOT NULL, `appPackage` TEXT, `direction` TEXT NOT NULL, `number` TEXT, `numberKey` TEXT, `name` TEXT, `sortName` TEXT NOT NULL, `startedAt` INTEGER NOT NULL, `durationMs` INTEGER NOT NULL, `sizeBytes` INTEGER NOT NULL, `mime` TEXT NOT NULL, `channels` INTEGER NOT NULL, `starred` INTEGER NOT NULL, `note` TEXT, `sim` TEXT, `lat` REAL, `lon` REAL, `address` TEXT, `method` TEXT, `health` TEXT NOT NULL, `transcribed` INTEGER NOT NULL, `deletedAt` INTEGER NOT NULL, `peaks` BLOB)",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `uri` TEXT NOT NULL, `fileName` TEXT NOT NULL, `kind` TEXT NOT NULL, `appPackage` TEXT, `direction` TEXT NOT NULL, `number` TEXT, `numberKey` TEXT, `name` TEXT, `sortName` TEXT NOT NULL, `startedAt` INTEGER NOT NULL, `durationMs` INTEGER NOT NULL, `sizeBytes` INTEGER NOT NULL, `mime` TEXT NOT NULL, `channels` INTEGER NOT NULL, `starred` INTEGER NOT NULL, `note` TEXT, `sim` TEXT, `lat` REAL, `lon` REAL, `address` TEXT, `method` TEXT, `health` TEXT NOT NULL, `transcribed` INTEGER NOT NULL, `deletedAt` INTEGER NOT NULL)",
         "fields": [
           {
             "fieldPath": "id",
@@ -147,11 +147,6 @@
             "columnName": "deletedAt",
             "affinity": "INTEGER",
             "notNull": true
-          },
-          {
-            "fieldPath": "peaks",
-            "columnName": "peaks",
-            "affinity": "BLOB"
           }
         ],
         "primaryKey": {
@@ -170,6 +165,16 @@
             ],
             "orders": [],
             "createSql": "CREATE INDEX IF NOT EXISTS `index_recordings_deletedAt_startedAt` ON `${TABLE_NAME}` (`deletedAt`, `startedAt`)"
+          },
+          {
+            "name": "index_recordings_deletedAt_sortName",
+            "unique": false,
+            "columnNames": [
+              "deletedAt",
+              "sortName"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_recordings_deletedAt_sortName` ON `${TABLE_NAME}` (`deletedAt`, `sortName`)"
           },
           {
             "name": "index_recordings_deletedAt_sizeBytes",
@@ -203,23 +208,46 @@
             "createSql": "CREATE INDEX IF NOT EXISTS `index_recordings_deletedAt_starred_startedAt` ON `${TABLE_NAME}` (`deletedAt`, `starred`, `startedAt`)"
           },
           {
-            "name": "index_recordings_numberKey_startedAt",
+            "name": "index_recordings_deletedAt_kind_startedAt",
             "unique": false,
             "columnNames": [
-              "numberKey",
+              "deletedAt",
+              "kind",
               "startedAt"
             ],
             "orders": [],
-            "createSql": "CREATE INDEX IF NOT EXISTS `index_recordings_numberKey_startedAt` ON `${TABLE_NAME}` (`numberKey`, `startedAt`)"
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_recordings_deletedAt_kind_startedAt` ON `${TABLE_NAME}` (`deletedAt`, `kind`, `startedAt`)"
           },
           {
-            "name": "index_recordings_sortName",
+            "name": "index_recordings_deletedAt_direction_startedAt",
             "unique": false,
             "columnNames": [
-              "sortName"
+              "deletedAt",
+              "direction",
+              "startedAt"
             ],
             "orders": [],
-            "createSql": "CREATE INDEX IF NOT EXISTS `index_recordings_sortName` ON `${TABLE_NAME}` (`sortName`)"
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_recordings_deletedAt_direction_startedAt` ON `${TABLE_NAME}` (`deletedAt`, `direction`, `startedAt`)"
+          },
+          {
+            "name": "index_recordings_numberKey_deletedAt_startedAt",
+            "unique": false,
+            "columnNames": [
+              "numberKey",
+              "deletedAt",
+              "startedAt"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_recordings_numberKey_deletedAt_startedAt` ON `${TABLE_NAME}` (`numberKey`, `deletedAt`, `startedAt`)"
+          },
+          {
+            "name": "index_recordings_startedAt",
+            "unique": false,
+            "columnNames": [
+              "startedAt"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_recordings_startedAt` ON `${TABLE_NAME}` (`startedAt`)"
           },
           {
             "name": "index_recordings_uri",
@@ -229,6 +257,49 @@
             ],
             "orders": [],
             "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_recordings_uri` ON `${TABLE_NAME}` (`uri`)"
+          }
+        ]
+      },
+      {
+        "tableName": "outlines",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`recordingId` INTEGER NOT NULL, `channels` INTEGER NOT NULL, `data` BLOB NOT NULL, PRIMARY KEY(`recordingId`), FOREIGN KEY(`recordingId`) REFERENCES `recordings`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        "fields": [
+          {
+            "fieldPath": "recordingId",
+            "columnName": "recordingId",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "channels",
+            "columnName": "channels",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "data",
+            "columnName": "data",
+            "affinity": "BLOB",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "recordingId"
+          ]
+        },
+        "foreignKeys": [
+          {
+            "table": "recordings",
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "recordingId"
+            ],
+            "referencedColumns": [
+              "id"
+            ]
           }
         ]
       },
@@ -366,7 +437,7 @@
       },
       {
         "tableName": "lines_fts",
-        "createSql": "CREATE VIRTUAL TABLE IF NOT EXISTS `${TABLE_NAME}` USING FTS4(`text` TEXT NOT NULL, content=`lines`)",
+        "createSql": "CREATE VIRTUAL TABLE IF NOT EXISTS `${TABLE_NAME}` USING FTS4(`text` TEXT NOT NULL, tokenize=unicode61, content=`lines`)",
         "fields": [
           {
             "fieldPath": "text",
@@ -381,7 +452,7 @@
         },
         "ftsVersion": "FTS4",
         "ftsOptions": {
-          "tokenizer": "simple",
+          "tokenizer": "unicode61",
           "tokenizerArgs": [],
           "contentTable": "lines",
           "languageIdColumnName": "",
@@ -662,7 +733,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'f9939a20398adbb50591e930ad06f198')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'e3280e89450bb120a57765043b69bb8f')"
     ]
   }
 }

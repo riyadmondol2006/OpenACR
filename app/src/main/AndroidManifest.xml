@@ -100,11 +100,14 @@
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts"/>
         </activity>
 
-        <!-- Exported only to senders with shell rights: the recording engine starts it when a call begins. -->
-        <service android:name=".record.RecordingService" android:exported="true" android:foregroundServiceType="microphone|specialUse" android:permission="android.permission.DUMP">
+        <!-- Starting a voice note is only possible from here, so no other app can switch the microphone on. -->
+        <activity-alias android:name=".ui.Dictate" android:exported="false" android:targetActivity=".ui.MainActivity"/>
+
+        <!-- Exported only to the shell and to root. No permission a normal app can be given, not even over adb, opens these. -->
+        <service android:name=".record.RecordingService" android:exported="true" android:foregroundServiceType="microphone|specialUse" android:permission="android.permission.INTERACT_ACROSS_USERS_FULL">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Keeps a call recording alive while the audio is captured by a process with shell rights"/>
         </service>
-        <receiver android:name=".priv.DaemonReceiver" android:exported="true" android:permission="android.permission.DUMP">
+        <receiver android:name=".priv.DaemonReceiver" android:exported="true" android:permission="android.permission.INTERACT_ACROSS_USERS_FULL">
             <intent-filter><action android:name="com.riyadm.openacr.DAEMON_READY"/></intent-filter>
         </receiver>
         <service android:name=".priv.PairingService" android:exported="false" android:foregroundServiceType="specialUse">
@@ -128,8 +131,6 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED"/>
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
-                <action android:name="android.intent.action.QUICKBOOT_POWERON"/>
-                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>
             </intent-filter>
         </receiver>
 

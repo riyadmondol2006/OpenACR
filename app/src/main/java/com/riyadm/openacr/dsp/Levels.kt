@@ -8,7 +8,7 @@ import kotlin.math.pow
 import kotlin.math.sqrt
 
 /** What one 100 ms block of one channel sounded like. */
-data class Block(val rms: Float, val peak: Int, val allZero: Boolean)
+data class Block(val rms: Float, val peak: Int, val allZero: Boolean = peak == 0)
 
 fun measure(pcm: ShortArray, frames: Int, channel: Int, channels: Int): Block {
     var sum = 0.0
@@ -21,7 +21,7 @@ fun measure(pcm: ShortArray, frames: Int, channel: Int, channels: Int): Block {
         if (a > peak) peak = a
         i += channels
     }
-    return Block(sqrt(sum / max(1, frames)).toFloat(), peak, peak == 0)
+    return Block(sqrt(sum / max(1, frames)).toFloat(), peak)
 }
 
 /** Tells speech from background noise with an adaptive noise floor. */

@@ -4,7 +4,9 @@ import android.net.Uri
 import android.util.Base64
 import com.riyadm.openacr.BuildConfig
 import com.riyadm.openacr.util.Http
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
 import okhttp3.Request
@@ -16,6 +18,7 @@ import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.security.SecureRandom
+import kotlin.coroutines.coroutineContext
 
 /**
  * Signs in to a cloud with the phone's browser. The answer comes back to a tiny web server that only listens inside
@@ -28,13 +31,14 @@ class OAuth(val clientId: String, val clientSecret: String, private val authUrl:
         val state = random(16)
         val challenge = Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray()), FLAGS)
         ServerSocket(PORT, 4, InetAddress.getByName("127.0.0.1")).use { server ->
-            server.soTimeout = 2000
+            server.soTimeout = 700
             val b = Uri.parse(authUrl).buildUpon().appendQueryParameter("client_id", clientId).appendQueryParameter("redirect_uri", REDIRECT).appendQueryParameter("response_type", "code")
                 .appendQueryParameter("code_challenge", challenge).appendQueryParameter("code_challenge_method", "S256").appendQueryParameter("state", state)
             if (scope.isNotEmpty()) b.appendQueryParameter("scope", scope)
             extra.forEach { (k, v) -> b.appendQueryParameter(k, v) }
             withContext(Dispatchers.Main) { open(b.build()) }
-            val code = waitForCode(server, state, done)
+            val job = coroutineContext.job
+            val code = waitForCode(server, state, done) { job.isActive }
             val f = FormBody.Builder().add("grant_type", "authorization_code").add("code", code).add("redirect_uri", REDIRECT).add("client_id", clientId).add("code_verifier", verifier)
             if (clientSecret.isNotEmpty()) f.add("client_secret", clientSecret)
             val j = JSONObject(Http.text(Request.Builder().url(tokenUrl).post(f.build()).build()))
@@ -43,10 +47,10 @@ class OAuth(val clientId: String, val clientSecret: String, private val authUrl:
         }
     }
 
-    private fun waitForCode(server: ServerSocket, state: String, done: String): String {
+    private fun waitForCode(server: ServerSocket, state: String, done: String, wanted: () -> Boolean): String {
         val until = System.currentTimeMillis() + 5 * 60_000
         while (System.currentTimeMillis() < until) {
-            if (Thread.interrupted()) throw InterruptedException()
+            if (!wanted()) throw CancellationException()
             val s = try { server.accept() } catch (_: SocketTimeoutException) { continue }
             s.use {
                 it.soTimeout = 5000

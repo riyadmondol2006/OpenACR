@@ -19,7 +19,7 @@ import kotlin.math.abs
 
 class Contact(val id: Long, val key: String?, val name: String?, val photo: Uri?) { val uri: Uri? get() = if (id > 0 && key != null) ContactsContract.Contacts.getLookupUri(id, key) else null }
 
-class LoggedCall(val number: String?, val name: String?, val direction: Direction, val at: Long, val seconds: Long, val sim: String?)
+class LoggedCall(val id: Long, val answered: Boolean, val number: String?, val name: String?, val direction: Direction, val at: Long, val seconds: Long, val sim: String?)
 
 /** Looks people up in the phone's address book and call log. Everything works without the permissions, just without names. */
 @SuppressLint("MissingPermission")
@@ -54,23 +54,31 @@ class Contacts(private val ctx: Context) {
         }.getOrNull()
     }
 
-    /** The call log entry of a call that started around [at]. */
-    suspend fun logged(at: Long, windowMs: Long = 20_000): LoggedCall? = calls(at - windowMs * 6, System.currentTimeMillis()).minByOrNull { abs(it.at - at) }?.takeIf {
-        // The log notes when an incoming call began to ring, the recording when it was answered.
-        abs(it.at - at) <= windowMs || it.direction == Direction.IN && at - it.at in 0..windowMs * 6
+    /** The newest entry in the call log. The entry of a running call will have a higher number. */
+    suspend fun newestLogId(): Long = withContext(Dispatchers.IO) {
+        if (!may(Manifest.permission.READ_CALL_LOG)) return@withContext 0L
+        runCatching { ctx.contentResolver.query(CallLog.Calls.CONTENT_URI, arrayOf(CallLog.Calls._ID), null, null, "${CallLog.Calls._ID} DESC")?.use { if (it.moveToFirst()) it.getLong(0) else 0L } }.getOrNull() ?: 0L
     }
+
+    /** True when the call log says that a waiting call was not taken. */
+    suspend fun declined(since: Long, afterId: Long): Boolean = calls(since - 60_000, System.currentTimeMillis() + 60_000).any { it.id > afterId && !it.answered }
+
+    /** The call log entry of a call that started around [at]. */
+    suspend fun logged(at: Long, afterId: Long = 0, windowMs: Long = 20_000): LoggedCall? = calls(at - 4 * 3_600_000L, System.currentTimeMillis() + 60_000).filter { it.id > afterId }
+        // The log notes when a call began to ring, a recording may begin when it is answered or later.
+        .filter { at - it.at in -windowMs..(it.seconds * 1000 + windowMs * 6) }.minByOrNull { abs(it.at - at) }
 
     suspend fun calls(from: Long, to: Long): List<LoggedCall> = withContext(Dispatchers.IO) {
         if (!may(Manifest.permission.READ_CALL_LOG)) return@withContext emptyList()
         runCatching {
             ctx.contentResolver.query(
-                CallLog.Calls.CONTENT_URI, arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.CACHED_NAME, CallLog.Calls.TYPE, CallLog.Calls.DATE, CallLog.Calls.DURATION, CallLog.Calls.PHONE_ACCOUNT_ID, CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME),
+                CallLog.Calls.CONTENT_URI, arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.CACHED_NAME, CallLog.Calls.TYPE, CallLog.Calls.DATE, CallLog.Calls.DURATION, CallLog.Calls.PHONE_ACCOUNT_ID, CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME, CallLog.Calls._ID),
                 "${CallLog.Calls.DATE} BETWEEN ? AND ?", arrayOf(from.toString(), to.toString()), "${CallLog.Calls.DATE} DESC",
             )?.use { c ->
                 buildList {
                     while (c.moveToNext() && size < 200) {
                         val dir = when (c.getInt(2)) { CallLog.Calls.OUTGOING_TYPE -> Direction.OUT; CallLog.Calls.INCOMING_TYPE, CallLog.Calls.ANSWERED_EXTERNALLY_TYPE -> Direction.IN; else -> Direction.UNKNOWN }
-                        add(LoggedCall(c.getString(0)?.ifBlank { null }, c.getString(1)?.ifBlank { null }, dir, c.getLong(3), c.getLong(4), simLabel(c.getString(6), c.getString(5))))
+                        add(LoggedCall(c.getLong(7), dir != Direction.UNKNOWN, c.getString(0)?.ifBlank { null }, c.getString(1)?.ifBlank { null }, dir, c.getLong(3), c.getLong(4), simLabel(c.getString(6), c.getString(5))))
                     }
                 }
             }

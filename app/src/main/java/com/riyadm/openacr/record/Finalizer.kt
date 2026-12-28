@@ -47,17 +47,12 @@ object Finalizer {
         return when (format.codec) {
             Format.PCM -> WavWriter(target, f.getInt("rate"), f.getInt("channels"))
             MediaFormat.MIMETYPE_AUDIO_AMR_NB -> RawWriter(target, "#!AMR\n".toByteArray())
-            MediaFormat.MIMETYPE_AUDIO_FLAC -> RawWriter(target, flacHead(f))
+            MediaFormat.MIMETYPE_AUDIO_FLAC -> FlacWriter(target, f)
             MediaFormat.MIMETYPE_AUDIO_OPUS -> MuxWriter(target, MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG, f)
             else -> MuxWriter(target, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4, f)
         }
     }
 
-    private fun flacHead(f: JSONObject): ByteArray {
-        val csd = Base64.decode(f.optString("csd-0"), Base64.NO_WRAP)
-        val marker = "fLaC".toByteArray()
-        return if (csd.size >= 4 && csd.copyOf(4).contentEquals(marker)) csd else marker + csd
-    }
 
     interface PacketWriter { fun write(ptsUs: Long, data: ByteArray); fun close() }
 
@@ -87,6 +82,34 @@ object Finalizer {
         private val out = target.outputStream().buffered(64 * 1024).apply { write(head) }
         override fun write(ptsUs: Long, data: ByteArray) = out.write(data)
         override fun close() = out.close()
+    }
+
+    /** FLAC keeps the length in its header, which is only known at the end. Without it players cannot seek. */
+    private class FlacWriter(private val target: File, f: JSONObject) : PacketWriter {
+        private val rate = f.getInt("rate")
+        private val out = target.outputStream().buffered(64 * 1024).apply { write(head(f)) }
+        private var last = 0L
+        private var before = 0L
+        override fun write(ptsUs: Long, data: ByteArray) { out.write(data); before = last; last = ptsUs }
+        override fun close() {
+            out.close()
+            val samples = (last + (last - before).coerceAtLeast(0)) * rate / 1_000_000
+            RandomAccessFile(target, "rw").use { it.seek(18); val v = it.readLong(); it.seek(18); it.writeLong(withSamples(v, samples)) }
+        }
+    }
+
+    /** The lowest 36 bits of this field are the number of samples. */
+    fun withSamples(field: Long, samples: Long) = field and (0xFFFFFFFFFL.inv()) or (samples and 0xFFFFFFFFFL)
+
+    fun head(f: JSONObject): ByteArray {
+        val csd = f.optString("csd-0").ifEmpty { null }?.let { Base64.decode(it, Base64.NO_WRAP) } ?: ByteArray(0)
+        val marker = "fLaC".toByteArray()
+        if (csd.size >= 42 && csd.copyOf(4).contentEquals(marker)) return csd
+        if (csd.size >= 38) return marker + csd
+        // Some encoders hand out no header at all.
+        val b = ByteBuffer.allocate(42).put(marker).put(0x80.toByte()).put(0).putShort(34).putShort(16).putShort(-1).put(ByteArray(6))
+        b.putLong(f.getInt("rate").toLong() shl 44 or ((f.getInt("channels") - 1L) shl 41) or (15L shl 36))
+        return b.put(ByteArray(16)).array()
     }
 
     class WavWriter(target: File, private val rate: Int, private val channels: Int) : PacketWriter {

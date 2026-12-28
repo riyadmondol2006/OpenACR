@@ -75,6 +75,23 @@ class SoundTest {
         assertEquals(0, jumps)
     }
 
+    @Test fun mixerPullsBackASourceThatRunsAhead() {
+        val m = TimelineMixer(16000, 2, 0)
+        // After a stall, half a second arrives late; from then on everything is on time again.
+        for (t in 100..1000 step 100) for (s in 0..1) m.write(s, ShortArray(1600) { 1 }, 1600, t * 1_000_000L)
+        m.write(0, ShortArray(6400) { 1 }, 6400, 1_800_000_000)
+        for (t in 1500..3000 step 100) { m.write(0, ShortArray(1600) { if (t == 2500) 900 else 1 }, 1600, t * 1_000_000L); m.write(1, ShortArray(1600) { if (t == 2500) 900 else 1 }, 1600, t * 1_000_000L) }
+        val o = drain(m, 3200)
+        fun first(side: Int) = (0 until o.size / 2).first { o[it * 2 + side].toInt() == 900 }
+        assertTrue("sides ${first(0) - first(1)} frames apart", abs(first(0) - first(1)) <= 1920)
+    }
+
+    @Test fun mixerSurvivesASourceThatRunsTooFast() {
+        val m = TimelineMixer(16000, 1, 0)
+        for (t in 100..120_000 step 100) { m.write(0, ShortArray(1680) { 1 }, 1680, t * 1_000_000L); while (m.read(t * 1_000_000L, 1600) != null) Unit }
+        for (t in 120_100..121_000 step 100) { m.write(0, ShortArray(16000) { 1 }, 16000, t * 1_000_000L); while (m.read((t - 900) * 1_000_000L, 1600) != null) Unit }
+    }
+
     @Test fun levelerRaisesQuietSpeechAndNeverClips() {
         val rnd = Random(1)
         val lv = VoiceLeveler(16000, true, 0, 14f)

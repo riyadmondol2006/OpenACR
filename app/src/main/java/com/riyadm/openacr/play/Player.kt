@@ -23,6 +23,8 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.riyadm.openacr.Graph
@@ -93,7 +95,7 @@ class Player(private val ctx: Context) : SensorEventListener {
         val factory = object : DefaultRenderersFactory(ctx) {
             override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink = DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf(mixer)).build()
         }
-        ExoPlayer.Builder(ctx, factory).setHandleAudioBecomingNoisy(true).setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000)
+        ExoPlayer.Builder(ctx, factory, DefaultMediaSourceFactory(ctx, DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true))).setHandleAudioBecomingNoisy(true).setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_SPEECH).build(), true).build().also { p ->
                 exo = p
                 p.skipSilenceEnabled = Graph.prefs.skipSilence.value
@@ -118,6 +120,8 @@ class Player(private val ctx: Context) : SensorEventListener {
             mixer.split = r.channels == 2
             mixer.me = 1f; mixer.them = 1f
             _state.value = PlayState(r.id, duration = r.durationMs, speed = p.playbackParameters.speed)
+            // Opening another recording to look at it must not play it.
+            if (!play) p.pause()
             p.setMediaItem(MediaItem.Builder().setUri(r.uri.toUri()).setMediaId(r.id.toString()).setMediaMetadata(MediaMetadata.Builder().setTitle(title(ctx, r.kind, r.name, r.number, r.appPackage)).setArtist("OpenACR").build()).build())
             p.prepare()
         }
@@ -125,7 +129,11 @@ class Player(private val ctx: Context) : SensorEventListener {
         if (play) resume()
     }
 
-    fun resume() { val p = exo ?: return; route(); p.play(); if (Graph.prefs.backgroundPlay.value) runCatching { ctx.startService(Intent(ctx, PlaybackService::class.java)) } }
+    fun resume() {
+        val p = exo ?: return
+        if (_state.value.error || p.playbackState == androidx.media3.common.Player.STATE_IDLE) { _state.value = _state.value.copy(error = false); p.prepare() }
+        route(); p.play(); if (Graph.prefs.backgroundPlay.value) runCatching { ctx.startService(Intent(ctx, PlaybackService::class.java)) }
+    }
     fun pause() { exo?.pause() }
     fun toggle() { if (_state.value.playing) pause() else resume() }
     fun seek(ms: Long) { exo?.seekTo(ms.coerceIn(0, _state.value.duration.coerceAtLeast(0))); publish() }

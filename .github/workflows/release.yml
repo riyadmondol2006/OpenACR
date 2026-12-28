@@ -151,7 +151,7 @@ jobs:
           # GitHub sometimes refuses a release that follows another one closely, so it gets a few chances.
           for try in 1 2 3; do
             if gh release view "$TAG" > /dev/null 2>&1; then
-              gh release upload "$TAG" dist/* --clobber && break
+              gh release upload "$TAG" dist/* --clobber && gh release edit "$TAG" --draft=false --latest && break
             else
               gh release create "$TAG" dist/* --title "OpenACR ${TAG#v}" --notes-file release-notes.md --target "$GITHUB_SHA" --latest && break
             fi

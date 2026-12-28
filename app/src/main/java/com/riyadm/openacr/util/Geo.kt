@@ -53,7 +53,10 @@ class Geo(private val ctx: Context) {
 
     suspend fun refreshAll(): Int {
         var n = 0
-        for (r in Graph.db.recordings().located()) address(r.lat!!, r.lon!!)?.let { Graph.db.recordings().address(r.id, it); n++ }
-        return n
+        var last = 0L
+        while (true) {
+            val part = Graph.db.recordings().located(last).ifEmpty { return n }
+            for (r in part) { last = r.id; address(r.lat, r.lon)?.let { Graph.db.recordings().address(r.id, it); n++ } }
+        }
     }
 }

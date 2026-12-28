@@ -64,7 +64,7 @@ class App : Application() {
             // A process can be started in the middle of a call. Picking it up comes before everything else.
             launch(Dispatchers.Main) { Graph.brain.resync() }
             if (Privileged.method != null) Privileged.awaitReady(10_000)
-            if (!Graph.recorder.active) Graph.recorder.recover()
+            Graph.recorder.collect()
             delay(3000)
             Graph.keeper.check()
             Graph.keeper.schedule()

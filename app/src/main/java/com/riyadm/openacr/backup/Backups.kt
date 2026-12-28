@@ -4,6 +4,7 @@ import android.app.Notification
 import android.content.Context
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -15,19 +16,27 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.riyadm.openacr.Graph
 import com.riyadm.openacr.R
-import com.riyadm.openacr.data.Filter
-import com.riyadm.openacr.data.Kind
 import com.riyadm.openacr.data.Recording
 import com.riyadm.openacr.data.Target
 import com.riyadm.openacr.data.Upload
+import com.riyadm.openacr.util.Http
 import com.riyadm.openacr.util.Notifications
 import com.riyadm.openacr.util.Secrets
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -37,6 +46,7 @@ import kotlin.coroutines.coroutineContext
 class Backups(private val ctx: Context) {
     class Progress(val target: String, val done: Int, val total: Int)
     val progress = MutableStateFlow<Progress?>(null)
+    private val one = Mutex()
 
     suspend fun save(t: Target, config: JSONObject): Long = Graph.db.misc().save(t.copy(config = Secrets.seal(config.toString()))).let { if (it > 0) it else t.id }
     fun config(t: Target): JSONObject = runCatching { JSONObject(Secrets.open(t.config)) }.getOrDefault(JSONObject())
@@ -46,105 +56,142 @@ class Backups(private val ctx: Context) {
     suspend fun test(type: Type, config: JSONObject): JSONObject = withContext(Dispatchers.IO) { var c = config; provider(ctx, type, config) { c = it }.use { it.test() }; c }
 
     /** Copies new recordings soon, as soon as the network the user allows is there. */
-    fun enqueue(now: Boolean = false) {
+    fun enqueue(now: Boolean = false, changed: Boolean = false) {
         val net = when { now -> NetworkType.CONNECTED; Graph.prefs.backupCellular.value -> NetworkType.CONNECTED; else -> NetworkType.UNMETERED }
         val r = OneTimeWorkRequestBuilder<BackupWorker>().setConstraints(Constraints(requiredNetworkType = net, requiresBatteryNotLow = !now)).setInitialDelay(if (now) 0 else 20, TimeUnit.SECONDS).build()
-        WorkManager.getInstance(ctx).enqueueUniqueWork("backup", if (now) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.APPEND_OR_REPLACE, r)
+        WorkManager.getInstance(ctx).enqueueUniqueWork("backup", if (now || changed) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.APPEND_OR_REPLACE, r)
     }
 
     fun cancel() { WorkManager.getInstance(ctx).cancelUniqueWork("backup") }
 
-    private fun remoteName(r: Recording): String {
-        if (!Graph.prefs.backupDateFirst.value) return r.fileName
-        val stamp = SimpleDateFormat("yyyy-MM-dd HH-mm-ss", Locale.ROOT).format(Date(r.startedAt))
-        return if (r.fileName.startsWith(stamp.take(10))) r.fileName else "$stamp ${r.fileName}"
+    private fun remoteName(r: Recording) = remoteName(r.fileName, r.startedAt)
+
+    private fun remoteName(file: String, at: Long): String {
+        if (!Graph.prefs.backupDateFirst.value) return file
+        val stamp = SimpleDateFormat("yyyy-MM-dd HH-mm-ss", Locale.ROOT).format(Date(at))
+        return if (file.startsWith(stamp.take(10))) file else "$stamp $file"
     }
+
+    private class Report(val copied: List<Long>, val error: String?)
 
     /** @return false when some target failed and should be tried again */
-    suspend fun run(onStep: suspend (Progress) -> Unit): Boolean = withContext(Dispatchers.IO) {
-        val dao = Graph.db.misc()
-        val targets = dao.activeTargets()
-        val pass = Graph.prefs.backupPassphrase.value.takeIf { Graph.prefs.backupEncrypt.value && it.isNotEmpty() }?.let { Secrets.open(it) }
-        var ok = true
-        for (t in targets) {
-            var error: String? = null
+    suspend fun run(onStep: suspend (Progress) -> Unit): Boolean = one.withLock {
+        withContext(Dispatchers.IO) {
+            val dao = Graph.db.misc()
+            val targets = dao.activeTargets()
+            val copied = HashSet<Long>()
+            var ok = true
             try {
-                open(t).use { p ->
-                    var done = 0
-                    val skipped = HashSet<Long>()
-                    while (true) {
-                        val batch = dao.pending(t.id, t.starredOnly).filter { it.id !in skipped }.ifEmpty { break }
-                        for (r in batch) {
-                            coroutineContext.ensureActive()
-                            Progress(t.title, done, done + batch.size).let { progress.value = it; onStep(it) }
-                            if (!Graph.library.store.exists(r.uri)) { skipped += r.id; continue }
-                            val temp = File(ctx.cacheDir, "up-${r.id}")
-                            try {
-                                Graph.library.store.open(r.uri).use { i -> temp.outputStream().use { o -> if (pass != null) Secrets.encrypt(i, o, pass) else i.copyTo(o) } }
-                                val folder = if (t.byDate) SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(Date(r.startedAt)) else null
-                                val remote = p.upload(temp, remoteName(r) + if (pass != null) ".enc" else "", if (pass != null) "application/octet-stream" else r.mime, folder)
-                                dao.save(Upload(r.id, t.id, remote, System.currentTimeMillis()))
-                                done++
-                            } finally { temp.delete() }
-                        }
-                    }
+                val pass = if (!Graph.prefs.backupEncrypt.value) null else runCatching { Secrets.open(Graph.prefs.backupPassphrase.value) }.getOrNull()?.ifEmpty { null }
+                    // Never falls back to plain files: after moving to a new phone the switch is on, but the passphrase is gone.
+                    ?: run { targets.forEach { dao.ran(it.id, System.currentTimeMillis(), ctx.getString(R.string.need_passphrase_backup)) }; return@withContext true }
+                for (t in targets) {
+                    val r = copy(t, pass, onStep)
+                    copied += r.copied
+                    if (r.error != null) { ok = false; Graph.log.add("backup", "${t.title}: ${r.error}") }
+                    dao.ran(t.id, System.currentTimeMillis(), r.error)
                 }
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
-                error = e.message ?: e.javaClass.simpleName
-                ok = false
-                Graph.log.add("backup", "${t.title}: $error")
-            }
-            dao.ran(t.id, System.currentTimeMillis(), error)
+            } finally { progress.value = null }
+            if (Graph.prefs.backupDeleteLocal.value) dropLocal(targets, copied)
+            ok
         }
-        progress.value = null
-        if (ok && targets.isNotEmpty() && Graph.prefs.backupDeleteLocal.value) dropLocal(targets)
-        ok
     }
 
-    /** Removes files that every active target has. The entries go to the trash, so there is time to change one's mind. */
-    private suspend fun dropLocal(targets: List<Target>) {
-        val need = targets.filter { !it.starredOnly }.ifEmpty { return }
-        val ids = Graph.db.recordings().ids(Filter().ids())
-        val gone = ArrayList<Long>()
-        for (id in ids) {
-            val c = Graph.db.query("SELECT COUNT(*) FROM uploads WHERE recordingId = $id AND targetId IN (${need.joinToString(",") { it.id.toString() }})", null).use { it.moveToFirst(); it.getInt(0) }
-            if (c >= need.size) gone += id
+    private suspend fun copy(t: Target, pass: String?, onStep: suspend (Progress) -> Unit): Report {
+        val dao = Graph.db.misc()
+        val copied = ArrayList<Long>()
+        var trouble: String? = null
+        var failed = 0
+        try {
+            stoppable(open(t)) { p ->
+                var at = 0L
+                var id = 0L
+                while (true) {
+                    val batch = dao.pending(t.id, t.starredOnly, at, id).ifEmpty { break }
+                    for (r in batch) {
+                        coroutineContext.ensureActive()
+                        at = r.startedAt; id = r.id
+                        Progress(t.title, copied.size, copied.size + batch.size).let { progress.value = it; onStep(it) }
+                        // A missing or refused file must not hold up all the others.
+                        try { dao.save(Upload(r.id, t.id, send(p, r, t, pass), System.currentTimeMillis())); copied += r.id } catch (e: FileProblem) { trouble = e.message; failed++ }
+                    }
+                }
+            }
+        } catch (e: CancellationException) { throw e } catch (e: Exception) { coroutineContext.ensureActive(); return Report(copied, e.message ?: e.javaClass.simpleName) }
+        return Report(copied, trouble?.let { if (failed > 1) "$it (+${failed - 1})" else it })
+    }
+
+    private fun send(p: Provider, r: Recording, t: Target, pass: String?): String {
+        val temp = File(ctx.cacheDir, "up-${r.id}-${System.nanoTime()}")
+        try {
+            try {
+                Graph.library.store.open(r.uri).use { i -> temp.outputStream().use { o -> if (pass != null) Secrets.encrypt(i, o, pass) else i.copyTo(o) } }
+            } catch (_: java.io.FileNotFoundException) { throw FileProblem(ctx.getString(R.string.file_missing, r.fileName)) } catch (e: SecurityException) { throw FileProblem("${r.fileName}: ${e.message}") }
+            val folder = if (t.byDate) SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(Date(r.startedAt)) else null
+            return try { p.upload(temp, remoteName(r) + if (pass != null) ".enc" else "", if (pass != null) "application/octet-stream" else r.mime, folder) }
+            catch (e: Http.Failed) { if (e.code == 400 || e.code == 413 || e.code == 415 || e.code == 422) throw FileProblem("${r.fileName}: ${e.message}") else throw e }
+        } finally { temp.delete() }
+    }
+
+    /** Network calls block their thread. When the work is stopped, the connection is cut so it ends at once. */
+    private suspend fun <T> stoppable(p: Provider, block: suspend (Provider) -> T): T {
+        var done = false
+        return coroutineScope {
+            val guard = launch(start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { if (!done) { Http.transfer.dispatcher.cancelAll(); runCatching { p.close() } } } }
+            try { withContext(Dispatchers.IO) { p.use { block(it) } } } finally { done = coroutineContext.isActive; guard.cancel() }
         }
+    }
+
+    /** Removes files that just reached every place that keeps full copies. They wait in the trash, so there is time to change one's mind. */
+    private suspend fun dropLocal(targets: List<Target>, copied: Set<Long>) {
+        // A mail that was accepted can still bounce, so a mailbox does not count as a safe copy.
+        val need = targets.filter { !it.starredOnly && it.type != Type.EMAIL.id }.map { it.id }.ifEmpty { return }
+        val gone = copied.filter { id -> need.all { t -> Graph.db.misc().isCopied(id, t) } }
         Graph.library.trash(gone)
     }
 
     /** Brings back recordings that are at the target but no longer on the phone. */
-    suspend fun restore(t: Target, onStep: (Int, Int) -> Unit): Int = withContext(Dispatchers.IO) {
-        val have = HashSet<String>()
-        Graph.db.query("SELECT fileName FROM recordings", null).use { while (it.moveToNext()) have += it.getString(0) }
-        val pass = Graph.prefs.backupPassphrase.value.takeIf { it.isNotEmpty() }?.let { Secrets.open(it) }
-        var n = 0
-        open(t).use { p ->
-            val list = p.list().filter { r -> val plain = r.name.removeSuffix(".enc"); plain !in have && plain.drop(20) !in have && plain.substringAfterLast('.').lowercase() in setOf("m4a", "ogg", "amr", "wav", "flac", "mp3", "mp4", "3gp", "aac", "opus") }
-            list.forEachIndexed { i, r ->
-                coroutineContext.ensureActive()
-                onStep(i, list.size)
-                val raw = File(ctx.cacheDir, "down-raw")
-                val plain = File(ctx.cacheDir, "down-plain")
-                try {
-                    p.download(r, raw)
-                    val enc = r.name.endsWith(".enc")
-                    if (enc) raw.inputStream().use { a -> plain.outputStream().use { Secrets.decrypt(a, it, pass ?: throw java.io.IOException(ctx.getString(R.string.need_passphrase))) } }
-                    val name = r.name.removeSuffix(".enc")
-                    val ext = name.substringAfterLast('.')
-                    Graph.library.store.save(if (enc) plain else raw, name.substringBeforeLast('.'), ext, android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.lowercase()) ?: "audio/$ext").let { s ->
-                        val at = com.riyadm.openacr.data.Names.parse(name.substringBeforeLast('.'))
-                        val (who, number) = com.riyadm.openacr.data.Names.nameAndNumber(at.who)
-                        val len = com.riyadm.openacr.play.Audio.durationMs(ctx, s.uri)
-                        Graph.db.recordings().insert(Recording(uri = s.uri, fileName = s.name, kind = at.kind.takeIf { at.at != null } ?: Kind.PHONE, appPackage = at.app, direction = at.direction, number = number, numberKey = com.riyadm.openacr.data.Names.key(number), name = who, sortName = (who ?: number.orEmpty()).lowercase(), startedAt = at.at ?: System.currentTimeMillis(), durationMs = len, sizeBytes = s.size, mime = "audio/*"))
-                            .let { id -> if (id > 0) Graph.db.misc().save(Upload(id, t.id, r.id, System.currentTimeMillis())) }
-                    }
-                    n++
-                } finally { raw.delete(); plain.delete() }
+    suspend fun restore(t: Target, onStep: (Int, Int) -> Unit): Int = one.withLock {
+        withContext(Dispatchers.IO) {
+            val have = Graph.db.misc().remotes(t.id).toHashSet()
+            val names = HashSet<String>()
+            Graph.db.query("SELECT fileName, startedAt FROM recordings", null).use { while (it.moveToNext()) names += remoteName(it.getString(0), it.getLong(1)) }
+            val pass = runCatching { Secrets.open(Graph.prefs.backupPassphrase.value) }.getOrNull()?.ifEmpty { null }
+            var n = 0
+            var failed = 0
+            var trouble = ""
+            stoppable(open(t)) { p ->
+                val list = p.list().filter { r -> val plain = r.name.removeSuffix(".enc"); r.id !in have && plain !in names && plain.substringAfterLast('.').lowercase() in SOUND }
+                if (pass == null && list.isNotEmpty() && list.all { it.name.endsWith(".enc") }) throw IOException(ctx.getString(R.string.need_passphrase))
+                list.forEachIndexed { i, r ->
+                    coroutineContext.ensureActive()
+                    onStep(i, list.size)
+                    // One damaged file, or one with an older passphrase, is skipped.
+                    try { bring(p, r, t, pass); n++ } catch (e: CancellationException) { throw e } catch (e: Exception) { coroutineContext.ensureActive(); failed++; trouble = "${r.name}: ${e.message}" }
+                }
             }
+            if (failed > 0) Graph.log.add("backup", "${t.title}: $failed files could not be restored. $trouble")
+            if (n == 0 && failed > 0) throw IOException(trouble)
+            n
         }
-        n
     }
+
+    private suspend fun bring(p: Provider, r: Remote, t: Target, pass: String?) {
+        val raw = File.createTempFile("down", null, ctx.cacheDir)
+        val plain = File.createTempFile("down", null, ctx.cacheDir)
+        try {
+            p.download(r, raw)
+            val enc = r.name.endsWith(".enc")
+            if (enc) raw.inputStream().buffered().use { a -> plain.outputStream().use { Secrets.decrypt(a, it, pass ?: throw IOException(ctx.getString(R.string.need_passphrase))) } }
+            val name = r.name.removeSuffix(".enc")
+            val ext = name.substringAfterLast('.')
+            val s = Graph.library.store.save(if (enc) plain else raw, name.substringBeforeLast('.'), ext, MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.lowercase()) ?: "audio/$ext")
+            val id = Graph.db.recordings().insert(Graph.library.describe(s))
+            if (id > 0) Graph.db.misc().save(Upload(id, t.id, r.id, System.currentTimeMillis()))
+        } finally { raw.delete(); plain.delete() }
+    }
+
+    private companion object { val SOUND = setOf("m4a", "ogg", "amr", "wav", "flac", "mp3", "mp4", "3gp", "aac", "opus") }
 }
 
 class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {

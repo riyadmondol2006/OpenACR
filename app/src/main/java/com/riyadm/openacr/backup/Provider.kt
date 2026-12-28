@@ -2,11 +2,14 @@ package com.riyadm.openacr.backup
 
 import android.content.Context
 import android.net.Uri
+import android.util.Base64
 import androidx.core.net.toUri
 import androidx.documentfile.provider.DocumentFile
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.HostKey
 import com.jcraft.jsch.JSch
+import com.jcraft.jsch.JSchException
+import com.jcraft.jsch.JSchHostKeyException
 import com.jcraft.jsch.Session
 import com.riyadm.openacr.util.Http
 import com.riyadm.openacr.util.Http.checked
@@ -14,7 +17,7 @@ import okhttp3.Credentials
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.MultipartBody
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -22,6 +25,7 @@ import org.apache.commons.net.ftp.FTP
 import org.apache.commons.net.ftp.FTPClient
 import org.apache.commons.net.ftp.FTPReply
 import org.apache.commons.net.ftp.FTPSClient
+import org.apache.commons.net.util.TrustManagerUtils
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -30,8 +34,10 @@ import java.util.Properties
 import javax.activation.DataHandler
 import javax.activation.FileDataSource
 import javax.mail.Authenticator
+import javax.net.ssl.HttpsURLConnection
 import javax.mail.Message
 import javax.mail.PasswordAuthentication
+import javax.mail.SendFailedException
 import javax.mail.Transport
 import javax.mail.internet.InternetAddress
 import javax.mail.internet.MimeBodyPart
@@ -41,6 +47,9 @@ import javax.mail.internet.MimeMultipart
 class Remote(val id: String, val name: String, val size: Long)
 
 /** A place recordings can be copied to. Used from one background thread. */
+/** Trouble with one recording. The others can still be copied. */
+class FileProblem(message: String) : IOException(message)
+
 interface Provider : AutoCloseable {
     /** Proves that the settings work. Throws a readable error if not. */
     fun test()
@@ -49,6 +58,9 @@ interface Provider : AutoCloseable {
     fun list(): List<Remote>
     fun download(remote: Remote, to: File)
     val canRestore: Boolean get() = true
+
+    /** The name, and then the same with a number, for places where files must not replace each other. */
+    fun names(name: String): Sequence<String> = sequence { yield(name); val dot = name.lastIndexOf('.').takeIf { it > 0 } ?: name.length; for (i in 2..200) yield("${name.substring(0, dot)} ($i)${name.substring(dot)}") }
     override fun close() {}
 }
 
@@ -70,6 +82,8 @@ fun provider(ctx: Context, type: Type, c: JSONObject, saveConfig: (JSONObject) -
     Type.FOLDER -> Folder(ctx, c.getString("uri").toUri())
 }
 
+private fun ask(r: Request, ok: (Int) -> Boolean = { it in 200..299 }) = Http.text(r, Http.transfer, ok)
+
 private val OCTETS = "application/octet-stream".toMediaType()
 private val JSON = "application/json; charset=utf-8".toMediaType()
 
@@ -89,7 +103,7 @@ class Token(private val c: JSONObject, private val o: OAuth, private val save: (
     fun request(url: String) = Request.Builder().url(url).header("Authorization", "Bearer ${get()}")
 
     /** Runs a request, once more with a new token if the server rejects the old one. */
-    fun call(build: (String) -> Request): String = try { Http.text(build(get())) } catch (e: Http.Failed) { if (e.code != 401) throw e; Http.text(build(get(true))) }
+    fun call(build: (String) -> Request): String = try { ask(build(get())) } catch (e: Http.Failed) { if (e.code != 401) throw e; ask(build(get(true))) }
 }
 
 private fun Request.Builder.bearer(t: String) = header("Authorization", "Bearer $t")
@@ -114,9 +128,9 @@ class Drive(private val t: Token) : Provider {
         val parent = root().let { if (folder != null) folder(folder, it) else it }
         val meta = JSONObject().put("name", name).put("parents", JSONArray().put(parent))
         // Resumable upload: first the description, then the content to the address the server names.
-        val where = Http.client.newCall(Request.Builder().url("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,size").bearer(t.get()).header("X-Upload-Content-Type", mime).post(meta.toString().toRequestBody(JSON)).build())
+        val where = Http.transfer.newCall(Request.Builder().url("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,size").bearer(t.get()).header("X-Upload-Content-Type", mime).post(meta.toString().toRequestBody(JSON)).build())
             .execute().use { it.checked().header("Location") ?: throw IOException("No upload address") }
-        val done = JSONObject(Http.text(Request.Builder().url(where).put(file.asRequestBody(OCTETS)).build()))
+        val done = JSONObject(ask(Request.Builder().url(where).put(file.asRequestBody(OCTETS)).build()))
         if (done.optLong("size", file.length()) != file.length()) throw IOException("Upload is incomplete")
         return done.getString("id")
     }
@@ -134,7 +148,7 @@ class Drive(private val t: Token) : Provider {
     override fun download(remote: Remote, to: File) = fetch(t.request("$api/files/${remote.id}?alt=media").build(), to)
 }
 
-private fun fetch(r: Request, to: File) { Http.client.newCall(r).execute().use { it.checked(); to.outputStream().use { o -> it.body.byteStream().copyTo(o) } } }
+private fun fetch(r: Request, to: File) { Http.transfer.newCall(r).execute().use { it.checked(); to.outputStream().use { o -> it.body.byteStream().copyTo(o) } } }
 
 class Dropbox(private val t: Token) : Provider {
     override fun test() { t.call { Request.Builder().url("https://api.dropboxapi.com/2/users/get_current_account").bearer(it).post(ByteArray(0).toRequestBody(null)).build() } }
@@ -144,8 +158,8 @@ class Dropbox(private val t: Token) : Provider {
 
     override fun upload(file: File, name: String, mime: String, folder: String?): String {
         val path = "/" + listOfNotNull(folder, name).joinToString("/")
-        if (file.length() < 140_000_000) return JSONObject(t.call { Request.Builder().url("https://content.dropboxapi.com/2/files/upload").bearer(it).header("Dropbox-API-Arg", ascii(JSONObject().put("path", path).put("mode", "add").put("autorename", true).put("mute", true))).post(file.asRequestBody(OCTETS)).build() }).getString("path_lower")
-        val part = 100_000_000
+        if (file.length() < 100_000_000) return JSONObject(t.call { Request.Builder().url("https://content.dropboxapi.com/2/files/upload").bearer(it).header("Dropbox-API-Arg", ascii(JSONObject().put("path", path).put("mode", "add").put("autorename", true).put("mute", true))).post(file.asRequestBody(OCTETS)).build() }).getString("path_lower")
+        val part = 8 * 1024 * 1024
         file.inputStream().use { s ->
             var at = 0L
             var id: String? = null
@@ -184,13 +198,14 @@ class OneDrive(private val t: Token) : Provider {
     override fun upload(file: File, name: String, mime: String, folder: String?): String {
         val path = listOfNotNull(folder, name).joinToString("/") { Uri.encode(it) }
         val s = JSONObject(t.call { Request.Builder().url("$root:/$path:/createUploadSession").bearer(it).post(JSONObject().put("item", JSONObject().put("@microsoft.graph.conflictBehavior", "rename")).toString().toRequestBody(JSON)).build() }).getString("uploadUrl")
+        if (file.length() == 0L) throw FileProblem("$name is empty")
         val part = 32 * 320 * 1024
         val size = file.length()
         file.inputStream().use { i ->
             var at = 0L
             while (true) {
                 val b = i.readNBytesCompat(part)
-                val r = Http.text(Request.Builder().url(s).header("Content-Range", "bytes $at-${at + b.size - 1}/$size").put(b.toRequestBody(OCTETS)).build())
+                val r = ask(Request.Builder().url(s).header("Content-Range", "bytes $at-${at + b.size - 1}/$size").put(b.toRequestBody(OCTETS)).build())
                 at += b.size
                 if (at >= size) return JSONObject(r).getString("id")
             }
@@ -211,6 +226,8 @@ class OneDrive(private val t: Token) : Provider {
 }
 
 class WebDav(c: JSONObject) : Provider {
+    /** Redirects are not followed when writing: an upload that ends up on a login page would look like a success. */
+    private val direct = Http.transfer.newBuilder().followRedirects(false).followSslRedirects(false).build()
     private val base = c.getString("url").trim().let { if (it.endsWith("/")) it else "$it/" }.toHttpUrl()
     private val auth = Credentials.basic(c.optString("user"), c.optString("password"), Charsets.UTF_8)
     private val made = HashSet<String>()
@@ -218,27 +235,31 @@ class WebDav(c: JSONObject) : Provider {
     private fun request(u: okhttp3.HttpUrl) = Request.Builder().url(u).header("Authorization", auth)
 
     override fun test() {
-        Http.text(request(base).method("PROPFIND", "".toRequestBody(null)).header("Depth", "0").build())
+        ask(request(base).method("PROPFIND", "".toRequestBody(null)).header("Depth", "0").build())
         mkdir("OpenACR")
     }
 
-    private fun mkdir(vararg parts: String) { if (made.add(parts.joinToString("/"))) Http.text(request(url(*parts)).method("MKCOL", null).build()) { it in 200..299 || it == 405 || it == 301 } }
+    private fun mkdir(vararg parts: String) { if (made.add(parts.joinToString("/"))) ask(request(url(*parts)).method("MKCOL", null).build()) { it in 200..299 || it == 405 || it == 301 } }
 
     override fun upload(file: File, name: String, mime: String, folder: String?): String {
         val dirs = listOfNotNull("OpenACR", folder)
         for (i in 1..dirs.size) mkdir(*dirs.take(i).toTypedArray())
-        val u = url(*(dirs + name).toTypedArray())
-        Http.text(request(u).put(file.asRequestBody(mime.toMediaType())).build())
-        return u.encodedPath
+        for (n in names(name)) {
+            val u = url(*(dirs + n).toTypedArray())
+            // Never replaces a file that is already there.
+            val code = direct.newCall(request(u).header("If-None-Match", "*").put(file.asRequestBody(mime.toMediaTypeOrNull() ?: OCTETS)).build()).execute().use { r -> if (r.code == 412) 412 else { r.checked(); r.code } }
+            if (code != 412) return u.encodedPath
+        }
+        throw FileProblem("Too many files with the same name")
     }
 
     override fun list(): List<Remote> = ArrayList<Remote>().also { walk(url("OpenACR", ""), it, 0) }
 
     private fun walk(dir: okhttp3.HttpUrl, out: MutableList<Remote>, depth: Int) {
-        val xml = Http.text(request(dir).method("PROPFIND", "".toRequestBody(null)).header("Depth", "1").build()) { it in 200..299 || it == 404 }
+        val xml = ask(request(dir).method("PROPFIND", "".toRequestBody(null)).header("Depth", "1").build()) { it in 200..299 || it == 404 }
         for (e in DavXml.parse(xml)) {
             val u = dir.resolve(e.href) ?: continue
-            if (u.host != dir.host || u.encodedPath.trimEnd('/') == dir.encodedPath.trimEnd('/')) continue
+            if (u.host != dir.host || u.scheme != dir.scheme || u.port != dir.port || u.encodedPath.trimEnd('/') == dir.encodedPath.trimEnd('/')) continue
             if (e.folder) { if (depth < 2) walk(u, out, depth + 1) } else out += Remote(u.encodedPath, u.pathSegments.last { it.isNotEmpty() }, e.size)
         }
     }
@@ -255,7 +276,12 @@ class Ftp(private val c: JSONObject) : Provider {
         f.connectTimeout = 15_000
         f.setDefaultTimeout(20_000)
         f.controlEncoding = "UTF-8"
-        if (f is FTPSClient) f.isEndpointCheckingEnabled = true
+        if (f is FTPSClient) {
+            // The library's own check only looks at dates. The phone's list of trusted issuers and the name decide here.
+            f.trustManager = TrustManagerUtils.getDefaultTrustManager(null)
+            f.hostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+            f.isEndpointCheckingEnabled = true
+        }
         f.connect(c.getString("host"), c.optInt("port", 21))
         if (!FTPReply.isPositiveCompletion(f.replyCode)) throw IOException("Server refused: ${f.replyString?.trim()}")
         if (!f.login(c.optString("user", "anonymous"), c.optString("password"))) throw IOException("Wrong user name or password")
@@ -277,8 +303,12 @@ class Ftp(private val c: JSONObject) : Provider {
     override fun upload(file: File, name: String, mime: String, folder: String?): String {
         enter(dir, "OpenACR", folder.orEmpty())
         val f = client()
-        if (!file.inputStream().use { f.storeFile(name, it) }) throw IOException("Upload failed: ${f.replyString?.trim()}")
-        return listOfNotNull(dir.ifEmpty { null }, "OpenACR", folder, name).joinToString("/", "/")
+        val there = f.listNames()?.map { it.substringAfterLast('/') }?.toSet().orEmpty()
+        val n = names(name).firstOrNull { it !in there } ?: throw FileProblem("Too many files with the same name")
+        // Under another name until it is complete, so a half file is never taken for a backup.
+        if (!file.inputStream().use { f.storeFile("$n.part", it) }) throw IOException("Upload failed: ${f.replyString?.trim()}")
+        if (!f.rename("$n.part", n)) throw IOException("Upload failed: ${f.replyString?.trim()}")
+        return listOfNotNull(dir.ifEmpty { null }, "OpenACR", folder, n).joinToString("/", "/")
     }
 
     override fun list(): List<Remote> { enter(dir, "OpenACR"); return ArrayList<Remote>().also { walk("/" + listOf(dir, "OpenACR").filter { it.isNotEmpty() }.joinToString("/"), it, 0) } }
@@ -300,14 +330,17 @@ class Sftp(private val c: JSONObject, private val save: (JSONObject) -> Unit) : 
         val s = j.getSession(c.optString("user"), c.getString("host"), c.optInt("port", 22))
         s.setPassword(c.optString("password"))
         // The server's key is remembered at the first connection. A different key later means something is wrong.
+        // Checked while connecting, before the password is sent.
         val known = c.optString("hostKey")
-        s.setConfig("StrictHostKeyChecking", "no")
+        if (known.isNotEmpty()) {
+            val host = c.getString("host").let { h -> val p = c.optInt("port", 22); if (p == 22) h else "[$h]:$p" }
+            j.hostKeyRepository.add(HostKey(host, Base64.decode(known.substringAfter(' '), Base64.NO_WRAP)), null)
+            s.setConfig("server_host_key", known.substringBefore(' ').let { if (it == "ssh-rsa") "rsa-sha2-512,rsa-sha2-256,ssh-rsa" else it })
+        }
+        s.setConfig("StrictHostKeyChecking", if (known.isEmpty()) "no" else "yes")
         s.timeout = 20_000
-        s.connect(20_000)
-        val hk: HostKey = s.hostKey
-        val now = hk.type + " " + hk.key
-        if (known.isNotEmpty() && known != now) { s.disconnect(); throw IOException("The server's identity has changed. Set up this backup again if that is expected.") }
-        if (known.isEmpty()) { c.put("hostKey", now); save(c) }
+        try { s.connect(20_000) } catch (e: JSchException) { throw if (e is JSchHostKeyException) IOException("The server's identity has changed. Set up this backup again if that is expected.") else e }
+        if (known.isEmpty()) { c.put("hostKey", s.hostKey.type + " " + s.hostKey.key); save(c) }
         session = s
         (s.openChannel("sftp") as ChannelSftp).also { it.connect(20_000); open = it }
     }
@@ -319,8 +352,11 @@ class Sftp(private val c: JSONObject, private val save: (JSONObject) -> Unit) : 
     override fun upload(file: File, name: String, mime: String, folder: String?): String {
         val p = at("OpenACR", folder)
         mkdirs(p)
-        sftp().put(file.path, "$p/$name")
-        return "$p/$name"
+        val s = sftp()
+        val n = names(name).firstOrNull { runCatching { s.stat("$p/$it") }.isFailure } ?: throw FileProblem("Too many files with the same name")
+        s.put(file.path, "$p/$n.part")
+        s.rename("$p/$n.part", "$p/$n")
+        return "$p/$n"
     }
     override fun list(): List<Remote> { mkdirs(at("OpenACR")); return ArrayList<Remote>().also { walk(at("OpenACR"), it, 0) } }
     private fun walk(p: String, out: MutableList<Remote>, depth: Int) {
@@ -347,6 +383,7 @@ class Email(private val c: JSONObject) : Provider {
     override fun test() { session().getTransport("smtp").use { it.connect() } }
 
     override fun upload(file: File, name: String, mime: String, folder: String?): String {
+        if (file.length() > 24_000_000) throw FileProblem("$name is too large for an email")
         val m = MimeMessage(session())
         m.setFrom(InternetAddress(c.optString("from").ifBlank { c.getString("user") }))
         m.setRecipients(Message.RecipientType.TO, InternetAddress.parse(c.optString("to").ifBlank { c.getString("user") }))
@@ -354,7 +391,7 @@ class Email(private val c: JSONObject) : Provider {
         val body = MimeBodyPart().apply { setText(name, "UTF-8") }
         val part = MimeBodyPart().apply { dataHandler = DataHandler(object : FileDataSource(file) { override fun getContentType() = mime }); fileName = javax.mail.internet.MimeUtility.encodeText(name, "UTF-8", null) }
         m.setContent(MimeMultipart().apply { addBodyPart(body); addBodyPart(part) })
-        Transport.send(m)
+        try { Transport.send(m) } catch (e: SendFailedException) { throw FileProblem(e.message ?: "The mail was refused") }
         return m.messageID ?: name
     }
     override fun list() = emptyList<Remote>()

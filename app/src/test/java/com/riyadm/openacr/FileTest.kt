@@ -6,13 +6,11 @@ import com.riyadm.openacr.data.Filter
 import com.riyadm.openacr.data.Kind
 import com.riyadm.openacr.data.Names
 import com.riyadm.openacr.data.Recording
-import com.riyadm.openacr.dsp.Block
 import com.riyadm.openacr.priv.SelfSigned
 import com.riyadm.openacr.priv.Wire
 import com.riyadm.openacr.record.JournalReader
 import com.riyadm.openacr.record.JournalWriter
-import com.riyadm.openacr.record.Ladder
-import com.riyadm.openacr.record.Rung
+import com.riyadm.openacr.record.Finalizer
 import com.riyadm.openacr.update.Versions
 import com.riyadm.openacr.util.Secrets
 import org.json.JSONArray
@@ -85,37 +83,6 @@ class FileTest {
         assertThrows(IOException::class.java) { Wire.read(Wire.stream(ByteArrayInputStream(byteArrayOf(1, 127, 0, 0, 0)))) }
     }
 
-    // Ladder
-
-    private val zero = Block(0f, 0, true)
-    private val voice = Block(2000f, 6000, false)
-    private val hiss = Block(12f, 40, false)
-    private fun Ladder.run(sec: Int, me: Block, them: Block, muted: Boolean = false, silenced: Boolean = false): Rung? { repeat(sec * 10) { observe(me, them, 100, silenced, muted)?.let { r -> return r } }; return null }
-
-    @Test fun ladderStaysWhenBothSidesAreHeard() { val l = Ladder(listOf(Rung.LINE_SPLIT, Rung.LINE_MIX), true); assertNull(l.run(120, voice, voice)); assertEquals(Rung.LINE_SPLIT, l.current) }
-    @Test fun ladderLeavesADeadLine() { val l = Ladder(listOf(Rung.LINE_SPLIT, Rung.LINE_AND_MIC, Rung.LINE_MIX), true); assertEquals(Rung.LINE_AND_MIC, l.run(10, zero, zero)); assertNull(l.run(60, voice, voice)) }
-    @Test fun ladderNoticesOneDeadSide() {
-        assertEquals(Rung.LINE_MIX, Ladder(listOf(Rung.LINE_AND_MIC, Rung.LINE_MIX), true).run(10, voice, zero))
-        assertEquals(Rung.LINE_AND_MIC, Ladder(listOf(Rung.LINE_SPLIT, Rung.LINE_AND_MIC), true).run(10, zero, voice))
-        assertNull("muting oneself is not a fault", Ladder(listOf(Rung.LINE_SPLIT, Rung.LINE_AND_MIC), true).run(30, zero, voice, muted = true))
-    }
-    @Test fun ladderAcceptsQuietPeople() = assertNull(Ladder(listOf(Rung.LINE_SPLIT, Rung.LINE_MIX), true).run(120, hiss, hiss))
-    @Test fun ladderReactsToSystemMuting() = assertEquals(Rung.VOICE_COMMUNICATION, Ladder(listOf(Rung.VOICE_RECOGNITION, Rung.VOICE_COMMUNICATION), true).run(3, zero, zero, silenced = true))
-    @Test fun ladderReopensAppCaptureOnceThenWaits() { val l = Ladder(listOf(Rung.APP_AND_MIC, Rung.SHELL_MIC), false); assertEquals(Rung.APP_AND_MIC, l.run(20, voice, zero)); assertNull(l.run(60, voice, zero)) }
-    @Test fun ladderReturnsToTheBestAndStopsHopping() {
-        val l = Ladder(listOf(Rung.LINE_SPLIT, Rung.LINE_MIX, Rung.SHELL_MIC), true)
-        repeat(20) { l.observe(voice, zero, 100, false, false) }
-        assertEquals(Rung.LINE_MIX, l.failed("x")); assertEquals(Rung.SHELL_MIC, l.failed("y")); assertEquals(Rung.LINE_SPLIT, l.failed("z")); assertTrue(l.settled); assertNull(l.run(60, zero, zero))
-    }
-    @Test fun ladderLearns() {
-        val o = Ladder.order(true, true, true, true, true, true, 35)
-        assertEquals(Rung.LINE_SPLIT, o[0]); assertTrue(Rung.APP_AND_MIC !in o)
-        assertEquals(Rung.LINE_MIX, Ladder.learned(o, mapOf("line_mix" to 2), mapOf("line_split" to 1))[0])
-        assertEquals(o, Ladder.learned(o, emptyMap(), emptyMap()))
-        assertEquals(Rung.APP_AND_MIC, Ladder.order(false, true, true, true, true, true, 35)[0])
-        assertTrue(Ladder.order(true, true, true, true, true, false, 35).none { it.shell }); assertEquals(Rung.VOICE_CALL, Ladder.order(true, false, false, false, false, false, 27)[0])
-    }
-
     // Names
 
     private val r = Recording(uri = "", fileName = "", kind = Kind.PHONE, direction = Direction.IN, number = "+49 170 1234567", name = "Änne / Co: <x>", startedAt = 1767225600000, durationMs = 0, sizeBytes = 0, mime = "")
@@ -144,6 +111,13 @@ class FileTest {
     @Test fun filterBuildsQueriesWithEveryValueBound() {
         val f = Filter("50% o'neil_", setOf(Kind.PHONE, Kind.VOIP), Direction.OUT, true, true, person = "1", app = "x", from = 5, to = 9)
         for (q in listOf(f.rows(), f.ids(), f.count())) { assertEquals(q.sql, q.sql.count { it == '?' }, q.argCount); assertFalse(q.sql.contains("neil")) }
+    }
+
+    @Test fun flacHeaderHoldsTheLength() {
+        val h = Finalizer.head(JSONObject().put("rate", 16000).put("channels", 2))
+        assertEquals(42, h.size); assertEquals("fLaC", String(h, 0, 4)); assertEquals(34, h[7].toInt())
+        val v = Finalizer.withSamples(ByteBuffer.wrap(h, 18, 8).long, 123_456_789)
+        assertEquals(16000L, v ushr 44); assertEquals(1L, v ushr 41 and 7); assertEquals(15L, v ushr 36 and 31); assertEquals(123_456_789L, v and 0xFFFFFFFFFL)
     }
 
     // Updates

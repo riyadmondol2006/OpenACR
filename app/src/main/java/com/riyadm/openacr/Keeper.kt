@@ -7,10 +7,12 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -27,6 +29,7 @@ import com.riyadm.openacr.detect.CallNotificationListener
 import com.riyadm.openacr.priv.Privileged
 import com.riyadm.openacr.util.Notifications
 import com.riyadm.openacr.util.Oem
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -53,7 +56,10 @@ class Keeper(private val ctx: Context) {
         Settings.Secure.getString(ctx.contentResolver, key).orEmpty().split(':').any { ComponentName.unflattenFromString(it) == ComponentName(ctx, cls) }
     }.getOrDefault(false)
 
-    fun check(): List<Check> {
+    /** Looks at everything again. The folder may be on a slow card or in a cloud, so never on the main thread. */
+    fun check() { Graph.scope.launch(Dispatchers.IO) { look() } }
+
+    private fun look() {
         val engine = Privileged.ready
         val wants = Privileged.method != null
         val p = Graph.prefs
@@ -73,7 +79,6 @@ class Keeper(private val ctx: Context) {
             put(Item.SPACE, Graph.library.store.freeBytes > 300_000_000)
         }
         _checks.value = list
-        return list
     }
 
     val problems get() = _checks.value.filter { it.level == Level.PROBLEM }
@@ -119,8 +124,9 @@ class Keeper(private val ctx: Context) {
     /** Brings the engine back once the phone is on Wi-Fi, which pairing needs for a moment after a restart. */
     fun restartEngine() {
         if (Privileged.method == null) return
-        val net = if (Privileged.method == Privileged.Method.ADB) NetworkType.UNMETERED else NetworkType.NOT_REQUIRED
-        WorkManager.getInstance(ctx).enqueueUniqueWork("engine", ExistingWorkPolicy.REPLACE, OneTimeWorkRequestBuilder<EngineWorker>().setConstraints(Constraints(requiredNetworkType = net)).build())
+        // Wireless debugging needs Wi-Fi, but not the internet, and a hotspot of another phone will do.
+        val c = if (Privileged.method != Privileged.Method.ADB) Constraints() else if (Build.VERSION.SDK_INT >= 28) Constraints.Builder().setRequiredNetworkRequest(NetworkRequest.Builder().removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), NetworkType.CONNECTED).build() else Constraints(requiredNetworkType = NetworkType.CONNECTED)
+        WorkManager.getInstance(ctx).enqueueUniqueWork("engine", ExistingWorkPolicy.REPLACE, OneTimeWorkRequestBuilder<EngineWorker>().setConstraints(c).setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build())
     }
 }
 
@@ -130,7 +136,8 @@ class CareWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         if (!Graph.prefs.onboarded.value || Graph.recorder.active) return Result.success()
         Graph.keeper.heal()
         if (Privileged.method != null && !Privileged.ready) Privileged.awaitReady(15_000)
-        Graph.recorder.recover()
+        Graph.recorder.collect()
+        Graph.backups.enqueue()
         Graph.library.cleanup()
         Graph.library.refreshNames()
         Graph.keeper.audit()
@@ -143,16 +150,16 @@ class EngineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
     override suspend fun doWork(): Result {
         val m = Privileged.method ?: return Result.success()
         if (Privileged.ready || Privileged.connect(m)) return Result.success()
-        if (runAttemptCount < 6) return Result.retry()
-        Notifications.show(applicationContext, Notifications.ID_ATTENTION, Notifications.builder(applicationContext, Notifications.ATTENTION).setContentTitle(applicationContext.getString(R.string.engine_down)).setContentText(applicationContext.getString(R.string.engine_down_text)).setContentIntent(Notifications.open(applicationContext, "health")).setAutoCancel(true).build())
-        return Result.failure()
+        if (runAttemptCount == 5) Notifications.show(applicationContext, Notifications.ID_ATTENTION, Notifications.builder(applicationContext, Notifications.ATTENTION).setContentTitle(applicationContext.getString(R.string.engine_down)).setContentText(applicationContext.getString(R.string.engine_down_text)).setContentIntent(Notifications.open(applicationContext, "health")).setAutoCancel(true).build())
+        // Never gives up; the pauses grow up to five hours.
+        return Result.retry()
     }
 }
 
 /** After a restart or an update everything is put back in place. */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action !in setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED, "android.intent.action.QUICKBOOT_POWERON", "com.htc.intent.action.QUICKBOOT_POWERON")) return
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         if (!Graph.prefs.onboarded.value) return
         val pending = goAsync()
         Graph.scope.launch {

@@ -10,6 +10,7 @@ import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import androidx.core.net.toUri
 import com.riyadm.openacr.Graph
 import com.riyadm.openacr.data.Direction
 import com.riyadm.openacr.data.Health
@@ -23,6 +24,7 @@ import com.riyadm.openacr.dsp.Peaks
 import com.riyadm.openacr.dsp.TwinDetector
 import com.riyadm.openacr.dsp.VoiceLeveler
 import com.riyadm.openacr.dsp.measure
+import com.riyadm.openacr.play.Audio
 import com.riyadm.openacr.priv.IRecorderDaemon
 import com.riyadm.openacr.priv.Privileged
 import com.riyadm.openacr.priv.Wire
@@ -37,6 +39,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 
@@ -51,6 +54,9 @@ class Recorder(private val ctx: Context) {
     private val finishing = Mutex()
     /** Recordings that are still being written or saved by their own thread. */
     private val busy = ConcurrentHashMap.newKeySet<String>()
+    /** True until everything recorded so far is safely in the library. */
+    val saving get() = busy.isNotEmpty()
+    private var failures = 0
 
     private val _live = MutableStateFlow<Live?>(null)
     val live: StateFlow<Live?> = _live
@@ -82,13 +88,31 @@ class Recorder(private val ctx: Context) {
     @Synchronized
     fun discard() { session?.unwanted = true; stop() }
 
-    fun update(info: CallInfo) { session?.info = info; _live.value = _live.value?.copy(info = info) }
+    /** Takes over new facts about the caller. What began the recording stays as it was. */
+    fun update(info: CallInfo) {
+        val s = session ?: return
+        s.info = info.copy(manual = s.info.manual, startedAt = s.info.startedAt, logAfter = s.info.logAfter)
+        _live.value = _live.value?.copy(info = s.info)
+    }
 
     fun mark(): Boolean {
         val s = session ?: return false
-        s.mark()
+        Graph.scope.launch(Dispatchers.IO) { runCatching { s.mark() } }
         _live.value = _live.value?.let { it.copy(marks = it.marks + 1) }
         return true
+    }
+
+    /** The engine has (re)connected. A recording that had to do without it changes over. */
+    fun engineArrived() { session?.upgrade = true }
+
+    /** A recording that broke down during a call is replaced by a new one, after a pause that grows if it keeps happening. */
+    private fun again(info: CallInfo, lastedMs: Long) {
+        failures = if (lastedMs > 30_000) 0 else failures + 1
+        val wait = (1000L shl failures.coerceAtMost(5)).coerceAtMost(30_000)
+        Graph.scope.launch(Dispatchers.Main) {
+            delay(wait)
+            if (Graph.director.call.value != null && !active && start(info.copy(startedAt = System.currentTimeMillis()))) RecordingService.raise(ctx)
+        }
     }
 
     private inner class Session(@Volatile var info: CallInfo, private val delayMs: Long) : Thread("recorder") {
@@ -96,6 +120,7 @@ class Recorder(private val ctx: Context) {
         private val file = File(journalDir, "$id.oaj").also { busy += id }
         @Volatile private var running = true
         @Volatile var unwanted = false
+        @Volatile var upgrade = false
         private var journal: JournalWriter? = null
         private var encoder: Encoder? = null
         private var source: PcmSource? = null
@@ -113,17 +138,22 @@ class Recorder(private val ctx: Context) {
         private var restore: (() -> Unit)? = null
         private lateinit var ladder: Ladder
         private lateinit var situation: String
+        /** Everything tried in this call: with the engine, without it, and with it again. */
+        private val ladders = ArrayList<Pair<String, Ladder>>()
+        private val reopened = HashMap<Rung, Long>()
+        private var usesShell: Boolean? = null
 
         fun end() { running = false }
 
-        fun mark() { encoder?.let { e -> journal?.event(e.positionUs, JSONObject().put("mark", true)) } }
+        fun mark() { val e = encoder ?: return; journal?.event(e.positionUs, JSONObject().put("mark", true)) }
 
         @SuppressLint("WakelockTimeout") // released in finally; a call has no known length
         override fun run() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            val until0 = SystemClock.elapsedRealtime()
             val lock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "openacr:recording").apply { setReferenceCounted(false); acquire() }
             try {
-                val until = SystemClock.elapsedRealtime() + delayMs
+                val until = until0 + delayMs
                 while (running && SystemClock.elapsedRealtime() < until) sleep(50)
                 if (running) record()
             } catch (t: Throwable) {
@@ -131,53 +161,83 @@ class Recorder(private val ctx: Context) {
                 Graph.log.add("error", "Recording stopped: ${t.message}")
                 _live.value = _live.value?.copy(problem = true)
             } finally {
+                val broke = running && !unwanted
+                val lasted = SystemClock.elapsedRealtime() - until0
                 runCatching { source?.close() }
                 runCatching { restore?.invoke() }
                 runCatching { encoder?.finish() }
-                runCatching { if (outChannels > 0 && encoder != null) journal?.peaks(peaks.toByteArray()) }
+                runCatching { if (encoder != null) journal?.peaks(peaks.toByteArray()) }
                 runCatching { journal?.close() }
                 if (unwanted) { file.delete(); journal = null }
                 if (journal != null) writeSide()
                 synchronized(this@Recorder) { if (session === this) { session = null; _live.value = null } }
+                if (broke && info.kind != Kind.MIC) again(info, lasted)
+                Graph.scope.launch(Dispatchers.Main) { RecordingService.refresh(ctx) }
                 runCatching { if (journal != null) runBlocking { finish(file, info, summary()) } }.onFailure { Log.e(TAG, "finish", it); Graph.log.add("error", "Saving will be tried again: ${it.message}") }
                 busy -= id
+                Graph.scope.launch(Dispatchers.Main) { RecordingService.refresh(ctx) }
+                Graph.scope.launch { collect() }
                 lock.release()
             }
         }
 
-        private fun record() {
-            val daemon = Privileged.daemon?.takeIf { Privileged.ready }
+        private fun climb(daemon: IRecorderDaemon?): Ladder {
             val a = (Privileged.state.value as? Privileged.State.Ready)?.abilities
             situation = listOf(if (phone) "phone" else info.appPackage ?: info.kind.name.lowercase(), route(), if (daemon != null) "engine" else "app").joinToString("/")
             val order = if (info.kind == Kind.MIC) listOf(Rung.MIC, Rung.VOICE_RECOGNITION) else {
-                val base = Ladder.order(phone, a?.uplink != false, a?.downlink != false, a?.call != false, a?.app != false, daemon != null, Build.VERSION.SDK_INT)
+                val base = Ladder.order(phone, a == null || a.phoneBothSides || a.uplink, a?.app != false, daemon != null, Build.VERSION.SDK_INT)
                 val known = runBlocking { Graph.db.misc().tuning(situation) }
                 val sorted = Ladder.learned(base, known.associate { it.rung to it.good }, known.associate { it.rung to it.bad })
                 val picked = Rung.of(if (phone) p.phoneSource.value else p.voipSource.value)
                 // A method picked by hand goes first; the others stay as a safety net.
                 if (picked != null && picked in base) listOf(picked) + (sorted - picked) else sorted
             }
-            ladder = Ladder(order, phone)
+            return Ladder(order, phone).also { ladder = it; ladders += situation to it; reopened.clear() }
+        }
+
+        private fun record() {
+            val wanted = info.kind != Kind.MIC
+            // A phone may have put the app to sleep, or restarted it for this very call. The engine is worth a short wait.
+            if (wanted && Privileged.method != null && !Privileged.ready) runBlocking { Privileged.awaitReady(1500) }
+            climb(Privileged.daemon?.takeIf { wanted && Privileged.ready })
+            upgrade = false
             rate = when { format.rate > 0 -> format.rate; info.kind == Kind.PHONE -> 16000; else -> 48000 }
             startNs = System.nanoTime()
             open(ladder.current)
-            outChannels = if (format.stereo && p.stereo.value && (source as? DaemonSource) != null && ladder.current.split) 2 else 1
+            // With an engine on its way, room for both sides is kept.
+            outChannels = if (format.stereo && p.stereo.value && wanted && (ladder.current.split || Privileged.method != null)) 2 else 1
             prepareOutput()
 
             var idle = 0
             while (running) {
+                if (upgrade) { upgrade = false; if (wanted && Privileged.ready && source !is DaemonSource) { Log.i(TAG, "engine is back"); climb(Privileged.daemon); change(ladder.current, true) } }
                 val s = source ?: break
                 val c = s.poll(500)
-                if (c == null) {
-                    if (s.ended || ++idle > 5) { idle = 0; change(ladder.failed(if (s.ended) "stopped" else "no data"), force = true) }
-                    continue
+                if (c != null) { idle = 0; write(c, s) }
+                if (source !== s) continue
+                when {
+                    s.ended && c == null -> lost(s, "stopped")
+                    s.dead -> lost(s, "input stopped")
+                    c == null && ++idle > 5 -> { idle = 0; lost(s, "no data") }
                 }
-                idle = 0
-                write(c, s)
             }
             // What is still on its way belongs to the call.
             source?.let { s -> s.close(); while (true) write(s.poll(0) ?: break, null) }
             source = null
+        }
+
+        private fun lost(s: PcmSource, why: String) {
+            if (s is DaemonSource && !Privileged.ready) {
+                // Go on with the app's own microphone and change back as soon as the engine is there again.
+                ladder.failed(Ladder.GONE)
+                climb(null)
+                return change(ladder.current, true)
+            }
+            val r = ladder.current
+            val now = SystemClock.elapsedRealtime()
+            val first = now - (reopened[r] ?: -60_000L) > 30_000
+            reopened[r] = now
+            change(if (first) r else ladder.failed(why), true)
         }
 
         private fun open(first: Rung) {
@@ -193,10 +253,13 @@ class Recorder(private val ctx: Context) {
             throw IllegalStateException(last?.message ?: "No way to capture audio worked")
         }
 
-        private fun make(r: Rung): PcmSource = if (r.shell) DaemonSource(Privileged.daemon ?: error("engine gone"), id, r, rate) else MicSource(ctx, r, rate)
+        private fun make(r: Rung): PcmSource = if (r.shell) DaemonSource(Privileged.daemon ?: error(Ladder.GONE), id, r, rate, ladder.nativeRate) else MicSource(ctx, r, rate)
 
         private fun settle(r: Rung) {
             _live.value = _live.value?.copy(rung = r)
+            // Listening with the app's own microphone needs another kind of foreground service than the engine does.
+            if (usesShell != null && usesShell != r.shell) Graph.scope.launch(Dispatchers.Main) { RecordingService.raise(ctx) }
+            usesShell = r.shell
             restore?.invoke()
             restore = if (info.kind == Kind.MIC) null else helpers(r)
         }
@@ -205,16 +268,15 @@ class Recorder(private val ctx: Context) {
             if (to == null && !force) return
             val next = to ?: ladder.current
             val old = source
-            Log.i(TAG, "now using ${next.id}")
-            if (old is DaemonSource && next.shell && !old.ended) try { old.switch(next); settle(next); return } catch (t: Throwable) { Log.w(TAG, "switch", t) }
+            Log.i(TAG, "now using ${next.id}${ladder.nativeRate.let { if (it > 0) " at $it" else "" }}")
+            if (old is DaemonSource && next.shell && !old.ended && Privileged.ready) try { old.switch(next, ladder.nativeRate); settle(next); return } catch (t: Throwable) { Log.w(TAG, "switch", t) }
             old?.close()
             source = null
-            // When every method was already tried, keep trying the best one instead of giving up on the call.
-            if (to == null) sleep(1000)
-            try { open(next) } catch (t: Throwable) {
+            try { open(next) } catch (_: Throwable) {
                 if (!running) return
+                // Nothing opens at the moment. Keep trying instead of giving up on the call.
                 sleep(1500)
-                source = runCatching { make(ladder.current) }.getOrNull() ?: Idle()
+                source = Idle()
             }
         }
 
@@ -274,7 +336,7 @@ class Recorder(private val ctx: Context) {
                 if (want != null) change(want)
             }
             val split = c.channels == 2 && ladder.current.split
-            if (split) { splitFrames += frames; twins.add(c.pcm, frames) }
+            if (split) { splitFrames += frames; if (from != null) twins.add(c.pcm, frames) }
             val e = encoder ?: return
             val pcm = arrange(c, frames, split)
             for (ch in 0 until outChannels) levelers[ch].process(pcm, frames, ch, outChannels)
@@ -302,29 +364,31 @@ class Recorder(private val ctx: Context) {
         private fun writeSide() = runCatching { File(journalDir, "$id.json").writeText(JSONObject().put("info", info.json()).toString()) }
 
         private fun summary(): Summary {
-            if (!::ladder.isInitialized) return Summary(Health.UNKNOWN, null, false)
-            val main = ladder.scores.maxByOrNull { it.value.ms } ?: return Summary(Health.UNKNOWN, null, false)
-            val (rung, s) = main
+            val scores = ladders.flatMap { it.second.scores.entries }
+            val main = scores.maxByOrNull { it.value.ms } ?: return Summary(Health.UNKNOWN, null, false)
+            val rung = main.key
             val truly = outChannels == 2 && splitFrames > framesOut / 2 && !twins.twins
-            val long = s.ms > 12_000
+            val hearing = scores.filter { it.key.hearsThem }
+            val them = hearing.sumOf { it.value.themSpeech }
+            val me = scores.sumOf { it.value.meSpeech }
+            val total = scores.sumOf { it.value.ms }
             val health = when {
                 info.kind == Kind.MIC -> Health.UNKNOWN
-                !s.heardThem && !s.heardMe -> Health.SILENT
-                rung.split && !twins.twins -> if (s.themSpeech >= 800 && s.meSpeech >= 300) Health.GOOD else if (!long) Health.UNKNOWN else if (s.themSpeech < 500 && s.meSpeech > 2000 || s.meSpeech < 200 && s.themSpeech > 2000 && !s.heardMe) Health.ONE_SIDED else Health.UNKNOWN
-                rung == Rung.LINE_MIX || rung == Rung.LINE_SPLIT -> if (s.themSpeech > 800) Health.GOOD else Health.UNKNOWN
-                long && s.themSpeech < 500 -> Health.SILENT
+                scores.none { it.value.heardThem || it.value.heardMe } -> Health.SILENT
+                hearing.sumOf { it.value.ms } < total / 2 -> Health.MIC_ONLY
+                rung.split && !twins.twins -> if (them >= 800 && me >= 300) Health.GOOD else if (total <= 12_000) Health.UNKNOWN else if (them < 500 && me > 2000 || me < 200 && them > 2000 && hearing.none { it.value.heardMe }) Health.ONE_SIDED else Health.UNKNOWN
+                them > 800 -> Health.GOOD
+                total > 12_000 && them < 500 -> Health.SILENT
                 else -> Health.UNKNOWN
             }
             if (info.kind != Kind.MIC) runBlocking {
-                val old = Graph.db.misc().tuning(situation).associateBy { it.rung }
-                for ((r, sc) in ladder.scores) {
-                    if (sc.ms < 5000 && sc.failed == null) continue
-                    val o = old[r.id] ?: Tuning(situation, r.id, 0, 0, 0)
-                    val good = sc.failed == null && (sc.themSpeech >= 800 || r.split && sc.heardThem)
-                    val bad = sc.failed != null || r == rung && (health == Health.SILENT || health == Health.ONE_SIDED)
-                    // Old results fade, so a system update that breaks a method is noticed quickly.
-                    if (good && !bad) Graph.db.misc().save(o.copy(good = minOf(o.good + 1, 20), bad = o.bad / 2, lastGood = System.currentTimeMillis()))
-                    else if (bad) Graph.db.misc().save(o.copy(bad = minOf(o.bad + 1, 20), good = o.good / 2))
+                for ((where, l) in ladders) {
+                    val old = Graph.db.misc().tuning(where).associateBy { it.rung }
+                    for ((r, good) in Ladder.verdicts(l.scores, info.direction != Direction.IN)) {
+                        val o = old[r.id] ?: Tuning(where, r.id, 0, 0, 0)
+                        // Old results fade, so a system update that breaks a method is noticed quickly.
+                        Graph.db.misc().save(if (good) o.copy(good = minOf(o.good + 1, 20), bad = o.bad / 2, lastGood = System.currentTimeMillis()) else o.copy(bad = minOf(o.bad + 1, 20), good = o.good / 2))
+                    }
                 }
             }
             return Summary(health, rung.id, truly)
@@ -358,8 +422,10 @@ class Recorder(private val ctx: Context) {
             if (head == null) return@withContext drop()
             val format = Format.of(head.optString("format"))
             var info = fallback ?: runCatching { CallInfo(JSONObject(side.readText()).getJSONObject("info")) }.getOrNull() ?: CallInfo(head.getJSONObject("info"))
+            workDir.mkdirs()
             val temp = File(workDir, journal.nameWithoutExtension + "." + format.ext)
-            val res = Finalizer.build(journal, format, temp)
+            if (workDir.usableSpace < journal.length() + 10_000_000) throw IOException("the phone is full")
+            val res = try { Finalizer.build(journal, format, temp).also { verify(temp, format, it) } } catch (t: Throwable) { temp.delete(); throw t }
             if (res.packets == 0 || temp.length() == 0L) {
                 temp.delete(); drop()
                 if (info.kind != Kind.MIC && fallback != null) Graph.log.add("error", "A call produced no audio at all")
@@ -370,13 +436,27 @@ class Recorder(private val ctx: Context) {
             val draft = Recording(
                 uri = "", fileName = "", kind = info.kind, appPackage = info.appPackage, direction = info.direction, number = info.number, numberKey = Names.key(info.number), name = info.name,
                 sortName = (info.name ?: info.number.orEmpty()).lowercase(), startedAt = info.startedAt, durationMs = res.durationMs, sizeBytes = temp.length(), mime = format.mime,
-                channels = if (sum?.split == false) 1 else res.channels, sim = info.sim, method = sum?.method, health = health, peaks = res.peaks,
+                channels = if (sum?.split == false) 1 else res.channels, sim = info.sim, method = sum?.method, health = health,
             )
-            val saved = Graph.library.publish(temp, draft, format.ext, res.events.filter { it.second.optBoolean("mark") }.map { it.first / 1000 }, sum == null)
-            temp.delete()
+            val saved = try { Graph.library.publish(temp, draft, format.ext, res.events.filter { it.second.optBoolean("mark") }.map { it.first / 1000 }, sum == null, res.peaks?.let { p -> p to res.channels }) } finally { temp.delete() }
             drop()
             Graph.afterCall.onSaved(saved, live = fallback != null)
         }
+    }
+
+    /** The journal is the only other copy, so it goes only after the finished file proved to hold the whole call. */
+    private fun verify(file: File, format: Format, r: Finalizer.Result) {
+        if (r.packets == 0 || format.codec == Format.PCM) return
+        val ms = Audio.durationMs(ctx, file.toUri().toString())
+        val mustKnow = format.ext == "m4a" || format.ext == "ogg"
+        if (ms == 0L && mustKnow && r.durationMs > 500 || ms > 0 && r.durationMs - ms > maxOf(3000, r.durationMs / 20)) throw IOException("the finished file is incomplete ($ms of ${r.durationMs} ms)")
+    }
+
+    /** Brings home everything that is still outside the library: sound kept by the engine, and unfinished journals. */
+    suspend fun collect() {
+        if (active) return
+        Privileged.daemon?.takeIf { Privileged.ready }?.let { collectSpools(it) }
+        recover()
     }
 
     /** Finishes recordings that were cut off by a crash, a killed process or an empty battery. */
@@ -388,14 +468,13 @@ class Recorder(private val ctx: Context) {
     }
 
     /** Adds audio the engine kept while the app was gone to the recording it belongs to. */
-    suspend fun collectSpools(d: IRecorderDaemon) = withContext(Dispatchers.IO) {
-        if (active) return@withContext
+    private suspend fun collectSpools(d: IRecorderDaemon) = withContext(Dispatchers.IO) {
         for (name in runCatching { d.spools() }.getOrNull().orEmpty()) runCatching {
+            if (name.substringBefore('-') in busy) return@runCatching
             finishing.withLock { ParcelFileDescriptor.AutoCloseInputStream(d.openSpool(name)).use { append(name, it) } }
             d.dropSpool(name)
             Graph.log.add("engine", "Recovered part of a call the phone had interrupted")
-        }.onFailure { Log.w(TAG, "spool $name", it); return@withContext }
-        recover()
+        }.onFailure { Log.w(TAG, "spool $name", it) }
     }
 
     private fun append(name: String, input: java.io.InputStream) {
@@ -441,9 +520,9 @@ class Recorder(private val ctx: Context) {
     companion object { private const val TAG = "OpenACR.recorder" }
 }
 
-fun CallInfo.json(): JSONObject = JSONObject().put("kind", kind.name).put("at", startedAt).put("direction", direction.name).putOpt("number", number).putOpt("name", name).putOpt("app", appPackage).putOpt("sim", sim)
+fun CallInfo.json(): JSONObject = JSONObject().put("kind", kind.name).put("at", startedAt).put("direction", direction.name).putOpt("number", number).putOpt("name", name).putOpt("app", appPackage).putOpt("sim", sim).put("logAfter", logAfter)
 
 fun CallInfo(j: JSONObject) = CallInfo(
     Kind.valueOf(j.getString("kind")), j.getLong("at"), Direction.valueOf(j.optString("direction", "UNKNOWN")),
-    j.optString("number").ifEmpty { null }, j.optString("name").ifEmpty { null }, j.optString("app").ifEmpty { null }, j.optString("sim").ifEmpty { null },
+    j.optString("number").ifEmpty { null }, j.optString("name").ifEmpty { null }, j.optString("app").ifEmpty { null }, j.optString("sim").ifEmpty { null }, logAfter = j.optLong("logAfter"),
 )

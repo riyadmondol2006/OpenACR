@@ -20,19 +20,25 @@ class CallTest {
     private class Rec(var split: Boolean = false) : CallBrain.Out {
         val log = ArrayList<String>()
         var last: CallInfo? = null
-        var phone = Phone.IDLE
+        var phone: Phone? = Phone.IDLE
         var mode = 0
+        var own: Boolean? = true
+        var micBusy = false
+        var declined = false
         override fun callStarted(info: CallInfo) { last = info; log += "start ${info.kind} ${info.direction} ${info.number ?: info.name ?: info.appPackage}" }
         override fun callChanged(info: CallInfo) { last = info; log += "change" }
         override fun callEnded(info: CallInfo) { log += "end" }
         override fun ringing(info: CallInfo) { log += "ring ${info.number ?: info.name}" }
         override fun phoneNow() = phone
         override fun audioModeNow() = mode
+        override fun phoneCallNow() = own
+        override fun othersRecord() = micBusy
+        override suspend fun waitingDeclined(since: Long) = declined
         override fun isCallApp(pkg: String) = pkg == "com.whatsapp"
         override fun splitCalls() = split
     }
 
-    private fun play(r: Rec = Rec(), block: TestScope.(CallBrain, Rec) -> Unit) = runTest { block(CallBrain(this, { currentTime }, r), r) }
+    private fun play(r: Rec = Rec(), block: TestScope.(CallBrain, Rec) -> Unit) = runTest { block(CallBrain(backgroundScope, { currentTime }, r), r) }
     private fun Rec.starts() = log.count { it.startsWith("start") }
     private fun Rec.ends() = log.count { it == "end" }
 
@@ -49,7 +55,8 @@ class CallTest {
     @Test fun missedCallRecordsNothing() = play { b, r -> b.onPhone(Phone.RINGING, "1"); b.onPhone(Phone.IDLE, "1"); assertEquals(0, r.starts()) }
 
     @Test fun secondCallIsSplitOnlyWhenWanted() {
-        play(Rec(true)) { b, r -> b.onPhone(Phone.OFFHOOK, "111"); b.onPhone(Phone.RINGING, "222"); b.onPhone(Phone.OFFHOOK, null); b.onPhone(Phone.IDLE, null); assertEquals(2, r.starts()); assertEquals(2, r.ends()); assertEquals("222", r.last!!.number) }
+        play(Rec(true)) { b, r -> b.onPhone(Phone.OFFHOOK, "111"); b.onPhone(Phone.RINGING, "222"); b.onPhone(Phone.OFFHOOK, null); advanceTimeBy(3000); b.onPhone(Phone.IDLE, null); assertEquals(2, r.starts()); assertEquals(2, r.ends()); assertEquals("222", r.last!!.number) }
+        play(Rec(true)) { b, r -> r.declined = true; b.onPhone(Phone.OFFHOOK, "111"); b.onPhone(Phone.RINGING, "222"); b.onPhone(Phone.OFFHOOK, null); advanceTimeBy(9000); b.onPhone(Phone.IDLE, null); assertEquals("a declined call splits nothing", 1, r.starts()); assertEquals("111", r.last!!.number) }
         play(Rec(false)) { b, r -> b.onPhone(Phone.OFFHOOK, "111"); b.onPhone(Phone.RINGING, "222"); b.onPhone(Phone.OFFHOOK, null); b.onPhone(Phone.IDLE, null); assertEquals(1, r.starts()); assertEquals(1, r.ends()) }
     }
 
@@ -101,6 +108,40 @@ class CallTest {
         advanceTimeBy(1000); r.mode = 0; repeat(4) { b.onAudioMode(0, null, Via.SYSTEM) }; b.onNotificationGone("k"); advanceTimeBy(5000)
         assertEquals(1, r.starts()); assertEquals(1, r.ends())
     }
+
+    @Test fun appCallsReportedAsPhoneCallsStayAppCalls() = play { b, r ->
+        // WhatsApp and others may register their calls with the system, which then says "off hook".
+        r.own = false; r.phone = Phone.OFFHOOK; b.onPhone(Phone.RINGING, null); b.onPhone(Phone.OFFHOOK, null); advanceTimeBy(300)
+        r.mode = 3; b.onAudioMode(3, "com.whatsapp", Via.SYSTEM); advanceTimeBy(5000)
+        assertEquals(1, r.starts()); assertEquals(Kind.VOIP, r.last!!.kind)
+        r.phone = Phone.IDLE; r.mode = 0; b.onPhone(Phone.IDLE, null); b.onAudioMode(0, null, Via.SYSTEM); advanceTimeBy(3000); assertEquals(1, r.ends())
+    }
+
+    @Test fun phoneCallIsRecordedEvenIfTheSystemDeniesIt() {
+        play { b, r -> r.own = false; r.phone = Phone.OFFHOOK; b.onPhone(Phone.OFFHOOK, null); r.mode = 2; advanceTimeBy(1000); assertEquals(Kind.PHONE, r.last!!.kind) }
+        play { b, r -> r.own = false; r.phone = Phone.OFFHOOK; b.onPhone(Phone.OFFHOOK, null); advanceTimeBy(5000); assertEquals("in doubt it is recorded", 1, r.starts()) }
+    }
+
+    @Test fun declinedPhoneCallDoesNotEndTheAppCall() = play { b, r ->
+        r.mode = 3; b.onAudioMode(3, "com.whatsapp", Via.SYSTEM); advanceTimeBy(400)
+        r.phone = Phone.RINGING; b.onPhone(Phone.RINGING, "5"); r.mode = 1; b.onAudioMode(1, null, Via.SYSTEM); advanceTimeBy(4000)
+        r.mode = 3; b.onAudioMode(3, "com.whatsapp", Via.SYSTEM); r.phone = Phone.IDLE; b.onPhone(Phone.IDLE, null); advanceTimeBy(1000)
+        assertEquals("com.whatsapp", b.current?.appPackage); assertEquals(Kind.VOIP, b.current?.kind)
+    }
+
+    @Test fun phoneCallIsFoundWithoutThePhonePermission() = play { b, r ->
+        r.phone = null; r.own = null; r.mode = 2; b.onAudioMode(2, null, Via.DAEMON); advanceTimeBy(1000); assertEquals(Kind.PHONE, r.last!!.kind)
+        r.mode = 0; b.onAudioMode(0, null, Via.DAEMON); advanceTimeBy(1000); assertEquals(1, r.ends())
+    }
+
+    @Test fun appThatNeverChangesTheAudioModeIsNoticedByItsNotification() = play { b, r ->
+        b.onNotification("k", "com.whatsapp", "Anna", false); advanceTimeBy(3000); assertEquals("a notification alone is not a call", 0, r.starts())
+        r.micBusy = true; b.onMicrophone(); advanceTimeBy(1600); assertEquals(1, r.starts()); assertEquals("Anna", r.last!!.name)
+        r.micBusy = false; b.onMicrophone(); advanceTimeBy(20_000); assertEquals("our own recording hides the other microphone", 0, r.ends())
+        b.onNotificationGone("k"); advanceTimeBy(1600); assertEquals(1, r.ends())
+    }
+
+    @Test fun endOfAppCallIsFoundWithoutASignal() = play { b, r -> r.mode = 3; b.onAudioMode(3, "com.whatsapp", Via.SYSTEM); advanceTimeBy(400); r.mode = 0; advanceTimeBy(6000); assertEquals(1, r.ends()) }
 
     // Policy
 

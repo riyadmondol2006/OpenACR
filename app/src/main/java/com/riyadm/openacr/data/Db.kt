@@ -38,13 +38,16 @@ interface RecordingDao {
     @Query("UPDATE recordings SET number = :number, numberKey = :key, name = :name, sortName = :sort WHERE id = :id") suspend fun caller(id: Long, number: String?, key: String?, name: String?, sort: String)
     @Query("UPDATE recordings SET name = :name, sortName = :sort WHERE numberKey = :key AND (name IS NULL OR name <> :name)") suspend fun rename(key: String, name: String, sort: String)
     @Query("UPDATE recordings SET address = :address WHERE id = :id") suspend fun address(id: Long, address: String?)
-    @Query("UPDATE recordings SET peaks = :peaks WHERE id = :id") suspend fun peaks(id: Long, peaks: ByteArray)
+    @Upsert suspend fun save(o: Outline)
+    @Query("SELECT * FROM outlines WHERE recordingId = :id") fun outline(id: Long): Flow<Outline?>
+    @Query("SELECT EXISTS(SELECT 1 FROM outlines WHERE recordingId = :id)") suspend fun hasOutline(id: Long): Boolean
+    @Query("UPDATE recordings SET channels = :n WHERE id = :id") suspend fun channels(id: Long, n: Int)
     @Query("UPDATE recordings SET transcribed = :on WHERE id = :id") suspend fun transcribed(id: Long, on: Boolean)
     @Query("SELECT id, uri, kind, appPackage, direction, number, name, startedAt, durationMs, sizeBytes, starred, note, health, transcribed, deletedAt, address FROM recordings WHERE deletedAt = 0 ORDER BY startedAt DESC LIMIT 1") fun latest(): Flow<RecordingRow?>
 
     @Query("SELECT id FROM recordings WHERE deletedAt = 0 AND starred = 0 AND startedAt < :before") suspend fun olderThan(before: Long): List<Long>
     @Query("SELECT id FROM recordings WHERE deletedAt BETWEEN 1 AND :before") suspend fun trashedBefore(before: Long): List<Long>
-    @Query("SELECT id, uri, kind, appPackage, direction, number, name, startedAt, durationMs, sizeBytes, starred, note, health, transcribed, deletedAt, address FROM recordings WHERE deletedAt = 0 AND starred = 0 ORDER BY startedAt LIMIT 500") suspend fun oldest(): List<RecordingRow>
+    @Query("SELECT id, uri, kind, appPackage, direction, number, name, startedAt, durationMs, sizeBytes, starred, note, health, transcribed, deletedAt, address FROM recordings WHERE deletedAt = 0 AND starred = 0 AND startedAt > :after ORDER BY startedAt LIMIT 500") suspend fun oldest(after: Long): List<RecordingRow>
     @Query("SELECT COUNT(*) count, COALESCE(SUM(sizeBytes),0) bytes, COALESCE(SUM(durationMs),0) durationMs FROM recordings WHERE deletedAt = 0") fun usage(): Flow<Usage>
     @Query("SELECT COUNT(*) count, COALESCE(SUM(sizeBytes),0) bytes, COALESCE(SUM(durationMs),0) durationMs FROM recordings WHERE deletedAt > 0") fun trashUsage(): Flow<Usage>
     @Query("SELECT COUNT(*) FROM recordings WHERE startedAt BETWEEN :from AND :to AND kind = 'PHONE'") suspend fun countBetween(from: Long, to: Long): Int
@@ -54,7 +57,7 @@ interface RecordingDao {
     fun people(q: String): PagingSource<Int, Person>
 
     @Query("SELECT id, lat, lon, name, number, address, startedAt, durationMs FROM recordings WHERE deletedAt = 0 AND lat IS NOT NULL ORDER BY startedAt DESC LIMIT 5000") fun places(): Flow<List<Place>>
-    @Query("SELECT * FROM recordings WHERE lat IS NOT NULL AND deletedAt = 0") suspend fun located(): List<Recording>
+    @Query("SELECT id, lat, lon FROM recordings WHERE lat IS NOT NULL AND lon IS NOT NULL AND id > :after ORDER BY id LIMIT 500") suspend fun located(after: Long): List<Spot>
 
     @Query("SELECT * FROM marks WHERE recordingId = :id ORDER BY posMs") fun marks(id: Long): Flow<List<Mark>>
     @Query("SELECT * FROM marks WHERE recordingId = :id ORDER BY posMs") suspend fun marksOf(id: Long): List<Mark>
@@ -96,12 +99,14 @@ interface MiscDao {
     @Query("UPDATE targets SET lastRunAt = :at, lastError = :error WHERE id = :id") suspend fun ran(id: Long, at: Long, error: String?)
     @Upsert suspend fun save(u: Upload)
     @Query("SELECT COUNT(*) FROM uploads WHERE targetId = :id") fun uploaded(id: Long): Flow<Int>
-    @Query("SELECT COUNT(*) FROM uploads WHERE recordingId = :id") suspend fun copies(id: Long): Int
-    @Query("SELECT r.* FROM recordings r WHERE r.deletedAt = 0 AND (:starredOnly = 0 OR r.starred = 1) AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.recordingId = r.id AND u.targetId = :target) ORDER BY r.startedAt LIMIT 50")
-    suspend fun pending(target: Long, starredOnly: Boolean): List<Recording>
+    @Query("SELECT r.* FROM recordings r WHERE r.deletedAt = 0 AND (:starredOnly = 0 OR r.starred = 1) AND (r.startedAt > :at OR r.startedAt = :at AND r.id > :id) AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.recordingId = r.id AND u.targetId = :target) ORDER BY r.startedAt, r.id LIMIT 50")
+    suspend fun pending(target: Long, starredOnly: Boolean, at: Long, id: Long): List<Recording>
+    @Query("SELECT EXISTS(SELECT 1 FROM uploads WHERE recordingId = :id AND targetId = :target)") suspend fun isCopied(id: Long, target: Long): Boolean
+    @Query("SELECT remote FROM uploads u JOIN recordings r ON r.id = u.recordingId WHERE u.targetId = :target") suspend fun remotes(target: Long): List<String>
+    @Query("SELECT DISTINCT recordingId FROM uploads") suspend fun copied(): List<Long>
 }
 
-@Database(entities = [Recording::class, Mark::class, Line::class, LineFts::class, Rule::class, Tuning::class, Event::class, Target::class, Upload::class], version = 1)
+@Database(entities = [Recording::class, Outline::class, Mark::class, Line::class, LineFts::class, Rule::class, Tuning::class, Event::class, Target::class, Upload::class], version = 1)
 abstract class Db : RoomDatabase() {
     abstract fun recordings(): RecordingDao
     abstract fun misc(): MiscDao
@@ -114,7 +119,7 @@ abstract class Db : RoomDatabase() {
 /** What the library screen shows. Turned into one indexed query. */
 data class Filter(
     val text: String = "", val kinds: Set<Kind> = emptySet(), val direction: Direction? = null, val starred: Boolean = false, val noted: Boolean = false,
-    val trash: Boolean = false, val person: String? = null, val personName: String? = null, val app: String? = null, val from: Long = 0, val to: Long = Long.MAX_VALUE,
+    val trash: Boolean = false, val person: String? = null, val personName: String? = null, val nobody: Boolean = false, val app: String? = null, val from: Long = 0, val to: Long = Long.MAX_VALUE,
     val sort: String = "date", val descending: Boolean = true,
 ) {
     val narrowed get() = text.isNotBlank() || kinds.isNotEmpty() || direction != null || starred || noted || app != null || from > 0 || to < Long.MAX_VALUE
@@ -127,18 +132,26 @@ data class Filter(
         if (noted) w.append(" AND (note IS NOT NULL OR id IN (SELECT recordingId FROM marks))")
         person?.let { w.append(" AND numberKey = ?"); args += it }
         personName?.let { w.append(" AND numberKey IS NULL AND name = ?"); args += it }
+        if (nobody) w.append(" AND numberKey IS NULL AND name IS NULL AND kind <> 'MIC'")
         app?.let { w.append(" AND appPackage = ?"); args += it }
         if (from > 0) { w.append(" AND startedAt >= ?"); args += from }
         if (to < Long.MAX_VALUE) { w.append(" AND startedAt < ?"); args += to }
         val t = text.trim()
         if (t.isNotEmpty()) {
-            val like = "%" + t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-            w.append(" AND (name LIKE ? ESCAPE '\\' OR number LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\' OR address LIKE ? ESCAPE '\\'")
-            repeat(4) { args += like }
+            fun like(s: String) = "%" + s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            // SQLite only ignores case for plain Latin letters, so other scripts are looked up in the usual spellings.
+            val low = t.lowercase()
+            val forms = listOf(t, low, low.replaceFirstChar(Char::uppercase)).distinct()
+            w.append(" AND (sortName LIKE ? ESCAPE '\\' OR number LIKE ? ESCAPE '\\'"); args += like(low); args += like(t)
+            for (f in forms) for (c in listOf("note", "address")) { w.append(" OR $c LIKE ? ESCAPE '\\'"); args += like(f) }
             val digits = t.filter(Char::isDigit)
             if (digits.length >= 3 && digits.length == t.count { !it.isWhitespace() && it !in "+-()" }) { w.append(" OR numberKey LIKE ?"); args += "%${digits.takeLast(9)}%" }
-            val words = t.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
-            if (words.isNotEmpty()) { w.append(" OR id IN (SELECT recordingId FROM lines WHERE rowid IN (SELECT rowid FROM lines_fts WHERE lines_fts MATCH ?))"); args += words.joinToString(" ") { "$it*" } }
+            // Scripts written without spaces have no words the index could find.
+            if (UNSPACED.containsMatchIn(t)) { w.append(" OR id IN (SELECT recordingId FROM lines WHERE text LIKE ? ESCAPE '\\')"); args += like(t) }
+            else {
+                val words = t.split(Regex("[^\\p{L}\\p{N}\\p{M}]+")).filter { it.isNotEmpty() }
+                if (words.isNotEmpty()) { w.append(" OR id IN (SELECT recordingId FROM lines WHERE rowid IN (SELECT rowid FROM lines_fts WHERE lines_fts MATCH ?))"); args += words.joinToString(" ") { "$it*" } }
+            }
             w.append(")")
         }
         return w.toString()
@@ -160,5 +173,8 @@ data class Filter(
     fun ids(): SupportSQLiteQuery { val a = ArrayList<Any>(); val w = where(a); return SimpleSQLiteQuery("SELECT id FROM recordings WHERE $w ORDER BY ${order()}", a.toArray()) }
     fun count(): SupportSQLiteQuery { val a = ArrayList<Any>(); val w = where(a); return SimpleSQLiteQuery("SELECT COUNT(*) FROM recordings WHERE $w", a.toArray()) }
 
-    companion object { const val COLUMNS = "id, uri, kind, appPackage, direction, number, name, startedAt, durationMs, sizeBytes, starred, note, health, transcribed, deletedAt, address" }
+    companion object {
+        private val UNSPACED = Regex("[\\u3040-\\u30ff\\u3400-\\u9fff\\u0e00-\\u0e7f\\u0e80-\\u0eff\\u1000-\\u109f\\u1780-\\u17ff]")
+        const val COLUMNS = "id, uri, kind, appPackage, direction, number, name, startedAt, durationMs, sizeBytes, starred, note, health, transcribed, deletedAt, address"
+    }
 }

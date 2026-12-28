@@ -45,7 +45,7 @@ class HomeWidget : AppWidgetProvider() {
                 v.setTextViewText(R.id.widget_last, if (last == null || Graph.prefs.pin.value.isNotEmpty()) ctx.getString(R.string.app_name) else title(ctx, last.kind, last.name, last.number, last.appPackage))
                 val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 v.setOnClickPendingIntent(R.id.widget_auto, PendingIntent.getBroadcast(ctx, 1, Intent(ctx, HomeWidget::class.java).setAction(TOGGLE), flags))
-                v.setOnClickPendingIntent(R.id.widget_mic, Notifications.open(ctx, "dictate"))
+                v.setOnClickPendingIntent(R.id.widget_mic, Notifications.dictate(ctx))
                 v.setOnClickPendingIntent(R.id.widget_text, Notifications.open(ctx, null))
                 m.updateAppWidget(me, v)
             }

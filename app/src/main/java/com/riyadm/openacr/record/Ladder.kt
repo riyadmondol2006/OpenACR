@@ -4,87 +4,151 @@ import com.riyadm.openacr.dsp.Block
 import com.riyadm.openacr.dsp.SpeechMeter
 
 /**
- * Watches what a capture method delivers and moves on to the next one when it turns out to be deaf.
- * Real microphones and phone lines always carry some noise, so a long run of exact zeros means nothing is connected.
+ * Watches what a capture method delivers and moves on when it turns out to be deaf.
+ *
+ * Exact zeros mean that nothing is connected, but also that a call is still ringing or on hold. So no verdict is final:
+ * after one round the ladder rests on the method that has the microphone *and* listens for the other side, and looks at
+ * the others again from time to time until the other person was heard.
  */
 class Ladder(private val candidates: List<Rung>, private val phone: Boolean) {
-    class Score { var ms = 0L; var themSpeech = 0L; var meSpeech = 0L; var heardThem = false; var heardMe = false; var failed: String? = null }
+    class Score { var ms = 0L; var themSpeech = 0L; var meSpeech = 0L; var heardThem = false; var heardMe = false; var broken: String? = null; var deafMs = 0L }
 
     val scores = LinkedHashMap<Rung, Score>()
-    private var index = 0
-    val current get() = candidates[index]
+    private val hearing = candidates.filter { it.hearsThem }
+    private val broken = HashMap<Rung, Int>()
+    /** Where to wait when nobody was heard anywhere: the microphone works there, and the other side may still come. */
+    private val home = listOf(Rung.LINE_AND_MIC, Rung.APP_AND_MIC).firstOrNull { it in candidates } ?: hearing.firstOrNull() ?: candidates.first()
+
+    var current: Rung = candidates.first()
+        private set
+    /** Sample rate to ask the phone for; 0 means the one of the recording. Changes with every round. */
+    val nativeRate get() = RATES[round % RATES.size]
+    private var round = 0
+    private var resting = false
+    private val tried = LinkedHashSet<Rung>()
+    private var restMs = 20_000L
+
     private var meMeter = SpeechMeter()
     private var themMeter = SpeechMeter()
+    private var here = 0L
     private var zeroMe = 0L
     private var zeroThem = 0L
     private var silentMs = 0L
-    private var reopened = false
-    var settled = candidates.size <= 1
-        private set
+    private var heardThemHere = false
+    private var heardMeHere = false
+    private var sinceReopen = 0L
 
-    private fun score() = scores.getOrPut(current) { Score() }
+    private fun score(r: Rung = current) = scores.getOrPut(r) { Score() }
+    private fun usable(r: Rung) = (broken[r] ?: 0) < 2
 
     /** @return the method to use from now on when a change is needed; the same one means "open it again" */
     fun observe(me: Block, them: Block, ms: Int, silenced: Boolean, micMuted: Boolean): Rung? {
         val s = score()
         s.ms += ms
+        here += ms
+        sinceReopen += ms
         if (meMeter.add(me, ms)) s.meSpeech += ms
         if (themMeter.add(them, ms)) s.themSpeech += ms
-        if (me.allZero) zeroMe += ms else { zeroMe = 0; s.heardMe = true }
-        if (them.allZero) zeroThem += ms else { zeroThem = 0; s.heardThem = true }
+        // Some drivers leave a bit or two of noise on a line that is not connected.
+        if (me.peak <= NOTHING) zeroMe += ms else { zeroMe = 0; s.heardMe = true; heardMeHere = true }
+        if (them.peak <= NOTHING) { zeroThem += ms; s.deafMs += ms } else { zeroThem = 0; s.heardThem = true; heardThemHere = true }
         silentMs = if (silenced) silentMs + ms else 0
-        if (settled) return null
-        val split = current.split
-        return when {
-            silentMs >= 1500 -> next("muted by the system")
-            zeroMe >= 4000 && zeroThem >= 4000 && !s.heardThem && !s.heardMe -> next("no signal")
-            split && phone && !s.heardThem && zeroThem >= 8000 -> next("other side silent")
-            split && phone && !s.heardMe && zeroMe >= 6000 && !micMuted -> next("own side silent")
-            split && !phone && !s.heardThem && zeroThem >= 12000 && !reopened -> { reopened = true; reset(); current }
-            zeroMe >= 25000 && zeroThem >= 25000 && !micMuted -> next("signal lost")
-            else -> null
+        val both = zeroMe >= 4000 && zeroThem >= 4000
+
+        if (!current.hearsThem) {
+            // Microphone only. Good enough when it hears anything, but worth another look at better ways now and then.
+            if (silentMs >= 1500 || both && !micMuted) return next()
+            return if (hearing.any(::usable) && here >= restMs) probeAgain() else null
         }
+        if (heardThemHere) {
+            if (current == Rung.LINE_SPLIT && !heardMeHere && zeroMe >= 6000 && !micMuted && Rung.LINE_AND_MIC in candidates && usable(Rung.LINE_AND_MIC) && Rung.LINE_AND_MIC !in tried) return go(Rung.LINE_AND_MIC)
+            // Heard before, silent for long: most likely on hold. Opening the same method again costs nothing.
+            return if (zeroMe >= 25_000 && zeroThem >= 25_000 && !micMuted && sinceReopen >= 60_000) { sinceReopen = 0; zeroMe = 0; zeroThem = 0; current } else null
+        }
+        if (resting) return if (here >= restMs) probeAgain() else null
+        // During a second look nothing is expected at once, so four seconds of nothing are enough.
+        return if (both || zeroThem >= (if (round > 0) 4000 else if (phone) 8000 else 12_000)) next() else null
     }
 
-    /** The current method could not be opened or stopped delivering. */
-    fun failed(why: String): Rung? = next(why)
+    /** The current method could not be opened, or stopped delivering. */
+    fun failed(why: String): Rung? { score().broken = why; broken[current] = (broken[current] ?: 0) + 1; return next() }
 
-    private fun next(why: String): Rung? {
-        score().failed = why
-        reset()
-        if (index < candidates.lastIndex) { index++; return current }
-        if (settled) return null
-        settled = true
-        // Everything was tried once. Go back to whatever delivered the most.
-        val best = candidates.indices.filter { scores[candidates[it]]?.let { s -> s.heardThem || s.heardMe } == true }
-            .maxByOrNull { val s = scores.getValue(candidates[it]); s.themSpeech * 2 + s.meSpeech + (if (s.heardThem) 1 else 0) }
-        if (best == null || best == index) return null
-        index = best
-        return current
+    private fun next(): Rung? {
+        tried += current
+        val left = (if (tried.any { it.hearsThem } || hearing.isNotEmpty()) hearing else emptyList()).firstOrNull { it !in tried && usable(it) }
+        if (left != null) return go(left)
+        if (current.hearsThem || resting) return rest()
+        // Microphone-only methods, one after the other, round and round.
+        val mics = candidates.filter { !it.hearsThem && usable(it) }.ifEmpty { broken.clear(); candidates.filter { !it.hearsThem } }.ifEmpty { candidates }
+        return go(mics.firstOrNull { it !in tried } ?: run { tried.clear(); mics.first() })
     }
 
-    private fun reset() { zeroMe = 0; zeroThem = 0; silentMs = 0; meMeter = SpeechMeter(); themMeter = SpeechMeter() }
+    private fun rest(): Rung? {
+        val best = scores.entries.filter { it.value.heardThem && usable(it.key) && it.key.hearsThem }.maxByOrNull { it.value.themSpeech * 2 + it.value.meSpeech + 1 }?.key
+        val to = best ?: home.takeIf(::usable) ?: hearing.firstOrNull(::usable) ?: candidates.firstOrNull { !it.hearsThem && usable(it) } ?: run { broken.clear(); candidates.first() }
+        val same = to == current && !resting
+        resting = to.hearsThem
+        clear()
+        tried.clear()
+        if (same) return null
+        current = to
+        return to
+    }
+
+    private fun probeAgain(): Rung? {
+        round++
+        restMs = (restMs * 2).coerceAtMost(120_000)
+        resting = false
+        tried.clear()
+        if (home.hearsThem) tried += home
+        val first = hearing.firstOrNull { it !in tried && usable(it) } ?: home
+        return go(first)
+    }
+
+    private fun go(r: Rung): Rung { tried += r; current = r; resting = false; clear(); return r }
+
+    private fun clear() { here = 0; zeroMe = 0; zeroThem = 0; silentMs = 0; heardThemHere = false; heardMeHere = false; meMeter = SpeechMeter(); themMeter = SpeechMeter() }
 
     companion object {
+        private const val NOTHING = 2
+        private val RATES = intArrayOf(0, 48000, 8000)
+
         /** Methods in the order they are worth trying on this phone. */
-        fun order(phone: Boolean, uplink: Boolean, downlink: Boolean, call: Boolean, app: Boolean, daemon: Boolean, sdk: Int): List<Rung> = buildList {
+        fun order(phone: Boolean, line: Boolean, app: Boolean, daemon: Boolean, sdk: Int): List<Rung> = buildList {
             if (daemon) {
-                if (phone) {
-                    if (uplink && downlink) add(Rung.LINE_SPLIT)
-                    if (downlink) add(Rung.LINE_AND_MIC)
-                    if (call) add(Rung.LINE_MIX)
-                } else if (app) { add(Rung.APP_AND_MIC); add(Rung.APP_AND_RAW_MIC) }
+                if (phone && line) { add(Rung.LINE_SPLIT); add(Rung.LINE_AND_MIC); add(Rung.LINE_STEREO); add(Rung.LINE_MIX) }
+                if (!phone && app) { add(Rung.APP_AND_MIC); add(Rung.APP_WIDE_AND_MIC) }
                 add(Rung.SHELL_MIC)
             }
-            if (phone && sdk < 29) { add(Rung.VOICE_CALL); add(Rung.VOICE_COMMUNICATION) }
+            if (phone && sdk < 29) add(Rung.VOICE_CALL)
             add(Rung.VOICE_RECOGNITION)
-            if (Rung.VOICE_COMMUNICATION !in this) add(Rung.VOICE_COMMUNICATION)
+            add(Rung.VOICE_COMMUNICATION)
             add(Rung.MIC)
             add(Rung.UNPROCESSED)
         }
 
-        /** Puts methods that proved themselves first and those that failed last. */
-        fun learned(order: List<Rung>, good: Map<String, Int>, bad: Map<String, Int>): List<Rung> =
-            order.sortedByDescending { r -> val g = good[r.id] ?: 0; val b = bad[r.id] ?: 0; if (g == 0 && b == 0) 0.5 else (g + 1.0) / (g + 2.0 * b + 2.0) }
+        /** Puts methods that proved themselves first. One that only has the microphone never overtakes one that hears both sides. */
+        fun learned(order: List<Rung>, good: Map<String, Int>, bad: Map<String, Int>): List<Rung> {
+            fun rank(r: Rung): Double { val g = good[r.id] ?: 0; val b = bad[r.id] ?: 0; return if (g == 0 && b == 0) 0.5 else (g + 1.0) / (g + 2.0 * b + 2.0) }
+            return order.filter { it.hearsThem }.sortedByDescending(::rank) + order.filter { !it.hearsThem }.sortedByDescending { if (it.shell) 2.0 else rank(it) }
+        }
+
+        /** What a finished call says about the methods it used: true for good, false for bad, nothing when it proves nothing. */
+        fun verdicts(scores: Map<Rung, Score>, mayHaveRung: Boolean): Map<Rung, Boolean> {
+            val winner = scores.entries.filter { it.key.hearsThem && it.value.themSpeech >= 800 }.maxByOrNull { it.value.themSpeech }?.key
+            return buildMap {
+                for ((r, s) in scores) when {
+                    s.broken == GONE -> {}
+                    s.broken != null && s.themSpeech < 800 -> put(r, false)
+                    r == winner -> put(r, true)
+                    // Silence counts against a method only if another one heard the person, and the call was not just ringing.
+                    winner != null && r.hearsThem && !s.heardThem && s.deafMs >= 4000 && !mayHaveRung -> put(r, false)
+                    !r.hearsThem && scores.keys.none { it.hearsThem } && s.meSpeech >= 1500 -> put(r, true)
+                }
+            }
+        }
+
+        /** The engine went away. That says nothing about the method. */
+        const val GONE = "engine gone"
     }
 }

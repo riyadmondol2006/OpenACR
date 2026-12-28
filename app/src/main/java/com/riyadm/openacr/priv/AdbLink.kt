@@ -7,13 +7,21 @@ import android.os.Build
 import android.provider.Settings
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
 import io.github.muntashirakon.adb.android.AdbMdns
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.math.BigInteger
 import java.security.KeyFactory
 import java.security.KeyPair
@@ -64,7 +72,8 @@ class AdbLink(private val ctx: Context) {
     }
 
     suspend fun pair(port: Int, code: String): Boolean = withContext(Dispatchers.IO) {
-        Manager().use { it.pair(HOST, port, code) }.also { if (it) File(dir, "paired").createNewFile() }
+        withTimeoutOrNull(20_000) { runInterruptible { Manager().use { it.pair(HOST, port, code) } } } == true
+    }.also { if (it) File(dir, "paired").createNewFile()
     }
 
     val onWifi: Boolean get() {
@@ -72,42 +81,73 @@ class AdbLink(private val ctx: Context) {
         return cm.allNetworks.any { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
     }
 
-    val wirelessDebugging get() = runCatching { Settings.Global.getInt(ctx.contentResolver, "adb_wifi_enabled", 0) }.getOrDefault(0) == 1
+    private fun global(key: String) = runCatching { Settings.Global.getInt(ctx.contentResolver, key, 0) }.getOrDefault(0) == 1
+    /** Only possible after the daemon has given the app the right to change these switches. */
+    private fun global(key: String, on: Boolean) = runCatching { Settings.Global.putInt(ctx.contentResolver, key, if (on) 1 else 0) }.getOrDefault(false)
 
-    /** Only possible after the daemon has given the app the right to change this one switch. */
-    fun setWirelessDebugging(on: Boolean) = runCatching { Settings.Global.putInt(ctx.contentResolver, "adb_wifi_enabled", if (on) 1 else 0) }.getOrDefault(false)
+    /** Set while wireless debugging is on because of this app, so it is switched off again even after a crash. */
+    private val byUs = File(dir, "switched-on")
 
-    /** Connects, runs [command] and returns what it printed. */
-    suspend fun run(command: String): String = withContext(Dispatchers.IO) {
-        val before = wirelessDebugging
-        val switched = !before && setWirelessDebugging(true)
-        if (switched) delay(1200)
-        try {
-            var last: Throwable? = null
-            repeat(3) {
-                val port = findPort(AdbMdns.SERVICE_TYPE_TLS_CONNECT, 8000) ?: run { last = IllegalStateException("Wireless debugging was not found"); return@repeat }
-                try {
-                    Manager().use { m ->
-                        check(m.connect(HOST, port)) { "Not connected" }
-                        m.openStream("shell:$command").use { s ->
-                            val out = ByteArrayOutputStream()
-                            val buf = ByteArray(1024)
-                            val until = System.nanoTime() + 8_000_000_000L
-                            while (System.nanoTime() < until && !out.toString().contains("openacr-started")) {
-                                val n = try { s.read(buf, 0, buf.size) } catch (_: Exception) { -1 }
-                                if (n < 0) break
-                                out.write(buf, 0, n)
-                            }
-                            return@withContext out.toString()
-                        }
-                    }
-                } catch (t: Exception) { last = t; delay(700) }
-            }
-            throw last ?: IllegalStateException("No connection")
-        } finally { if (switched) setWirelessDebugging(false) }
+    private fun wirelessOn(): Boolean {
+        if (global(WIRELESS) || !global(WIRELESS, true)) return false
+        byUs.createNewFile()
+        return true
     }
 
-    companion object { private const val HOST = "127.0.0.1" }
+    private fun wirelessOff() {
+        // Android ends everything that wireless debugging started once no kind of debugging is left. USB debugging
+        // keeps the engine alive; if it cannot be on, wireless debugging has to stay on.
+        if (!global(USB) && !(global(USB, true) && global(USB))) return
+        global(WIRELESS, false)
+        byUs.delete()
+    }
+
+    /** Puts right what a crash in the middle of [run] left behind. */
+    fun tidy() { if (byUs.exists()) wirelessOff() }
+
+    /** Connects, runs [command] and returns what it printed. Never takes longer than [limitMs]. */
+    suspend fun run(command: String, limitMs: Long = 45_000): String = withContext(Dispatchers.IO) {
+        val switched = wirelessOn()
+        if (switched) delay(1200)
+        try {
+            withTimeout(limitMs) {
+                var last: Throwable? = null
+                repeat(3) {
+                    val port = findPort(AdbMdns.SERVICE_TYPE_TLS_CONNECT, 8000) ?: run { last = IllegalStateException("Wireless debugging was not found"); return@repeat }
+                    try { return@withTimeout talk(port, command) } catch (e: CancellationException) { throw e } catch (t: Exception) { last = t; delay(700) }
+                }
+                throw last ?: IllegalStateException("No connection")
+            }
+        } catch (_: TimeoutCancellationException) { throw IllegalStateException("Wireless debugging did not answer") } finally { if (switched) withContext(NonCancellable) { wirelessOff() } }
+    }
+
+    /** The library can wait forever for a peer that says nothing, so another coroutine pulls the plug in time. */
+    private suspend fun talk(port: Int, command: String): String = coroutineScope {
+        val m = Manager()
+        val guard = launch { delay(13_000); runCatching { m.close() } }
+        try {
+            runInterruptible {
+                check(m.connect(HOST, port)) { "Not connected" }
+                m.openStream("shell:$command").use { s ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(1024)
+                    val until = System.nanoTime() + 8_000_000_000L
+                    while (System.nanoTime() < until && !out.toString().contains("openacr-started")) {
+                        val n = try { s.read(buf, 0, buf.size) } catch (_: IOException) { -1 }
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                    }
+                    out.toString()
+                }
+            }
+        } finally { guard.cancel(); runCatching { m.close() } }
+    }
+
+    companion object {
+        private const val HOST = "127.0.0.1"
+        private const val WIRELESS = "adb_wifi_enabled"
+        private const val USB = "adb_enabled"
+    }
 }
 
 /** Builds the small self-signed certificate that wireless debugging identifies a client by. */

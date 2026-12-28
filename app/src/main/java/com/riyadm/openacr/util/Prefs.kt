@@ -50,7 +50,7 @@ class Prefs(ctx: Context) {
     val voipOff = set("voip_off")
     val voipExtra = set("voip_extra")
     val otherApps = bool("other_apps", false)
-    val splitCalls = bool("split_calls", true)
+    val splitCalls = bool("split_calls", false)
     val phoneDelay = float("phone_delay", 0f)
     val voipDelay = float("voip_delay", 0f)
 

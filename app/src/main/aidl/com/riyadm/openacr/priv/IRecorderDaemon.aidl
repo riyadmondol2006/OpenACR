@@ -9,8 +9,9 @@ interface IRecorderDaemon {
     int version() = 1;
     int uid() = 2;
     void attach(IBinder token, IDaemonCallback callback) = 3;
-    ParcelFileDescriptor start(String session, String rung, int rate) = 4;
-    void switchRung(String rung) = 5;
+    /** @param nativeRate sample rate to ask the phone for, 0 for the same as rate */
+    ParcelFileDescriptor start(String session, String rung, int rate, int nativeRate) = 4;
+    void switchRung(String rung, int nativeRate) = 5;
     void stop(String session) = 6;
     Bundle probe() = 7;
     String[] spools() = 8;

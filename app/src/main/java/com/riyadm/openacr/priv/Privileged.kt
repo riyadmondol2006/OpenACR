@@ -20,7 +20,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
@@ -65,6 +64,7 @@ object Privileged {
     fun init(context: Context) {
         ctx = context.applicationContext
         adb = AdbLink(ctx)
+        Graph.scope.launch(Dispatchers.IO) { runCatching { adb.tidy() } }
         Shizuku.addBinderReceivedListenerSticky { if (Graph.prefs.engineMethod.value == Method.SHIZUKU.id && !ready) reconnect() }
     }
 
@@ -79,6 +79,10 @@ object Privileged {
     fun onBinder(d: IRecorderDaemon, via: Method?) {
         Graph.scope.launch(Dispatchers.IO) {
             try {
+                // Left over from before the engine was switched off.
+                if (method == null && waiting == null) { d.quit(); return@launch }
+                val known = daemon
+                if (known != null && known.asBinder() === d.asBinder() && ready) return@launch
                 if (d.version() != version && !Graph.recorder.active) {
                     // The app was updated while an older daemon kept running. It starts its successor itself.
                     if (method == Method.SHIZUKU || via == Method.SHIZUKU) { runCatching { d.quit() }; if (waiting == null) reconnect(); return@launch }
@@ -90,11 +94,13 @@ object Privileged {
                 d.asBinder().linkToDeath({ onDied(d) }, 0)
                 d.attach(token, callback)
                 daemon = d
+                bornAt = SystemClock.elapsedRealtime()
                 val m = via ?: method ?: Method.ROOT
                 _state.value = State.Ready(m, probed)
                 waiting?.complete(d)
                 if (!Graph.recorder.active) { probed = d.probe().abilities(); _state.value = State.Ready(m, probed) }
-                Graph.recorder.collectSpools(d)
+                Graph.recorder.engineArrived()
+                Graph.recorder.collect()
                 Graph.keeper.onDaemonReady()
             } catch (t: Exception) { Log.w(TAG, "attach", t) }
         }
@@ -102,12 +108,17 @@ object Privileged {
 
     private fun Bundle.abilities() = Abilities(getInt("uid"), getBoolean("uplink"), getBoolean("downlink"), getBoolean("call"), getBoolean("mic"), getBoolean("app"))
 
+    private var bornAt = 0L
+
     private fun onDied(d: IRecorderDaemon) {
         if (daemon?.asBinder() !== d.asBinder()) return
         daemon = null
         _state.value = State.Off
+        if (method == null) return
         Graph.log.add("engine", "The recording engine stopped. Starting it again.")
-        reconnect()
+        // One that dies young would only die again, so the next tries come from a schedule with growing pauses.
+        if (SystemClock.elapsedRealtime() - bornAt > 60_000 || Graph.recorder.active) reconnect()
+        Graph.keeper.restartEngine()
     }
 
     fun reconnect() { val m = method ?: return; Graph.scope.launch { connect(m) } }
@@ -140,11 +151,12 @@ object Privileged {
         }
     }
 
+    /** Waits for the engine, starting it if needed. */
     suspend fun awaitReady(timeoutMs: Long): IRecorderDaemon? {
         if (ready) return daemon
-        if (method == null) return null
-        if (_state.value !is State.Connecting) reconnect()
-        withTimeoutOrNull(timeoutMs) { state.first { it is State.Ready || it is State.Failed } }
+        val m = method ?: return null
+        val job = Graph.scope.async { connect(m) }
+        withTimeoutOrNull(timeoutMs) { job.await() }
         return daemon?.takeIf { ready }
     }
 

@@ -4,7 +4,12 @@ import com.riyadm.openacr.R
 import androidx.compose.ui.res.stringResource
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.provider.MediaStore
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
@@ -25,7 +30,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -116,6 +121,7 @@ import com.riyadm.openacr.data.Kind
 import com.riyadm.openacr.data.RecordingRow
 import com.riyadm.openacr.detect.VoipApps
 import com.riyadm.openacr.priv.Privileged
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -125,13 +131,16 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-sealed interface Entry { data class Day(val at: Long) : Entry; data class Row(val r: RecordingRow) : Entry }
+sealed interface Entry { data class Day(val day: Int, val at: Long) : Entry; data class Row(val r: RecordingRow) : Entry }
 
 /** Loads the library in small pages, so ten recordings and a hundred thousand feel the same. */
 class LibraryModel : ViewModel() {
     val filter = MutableStateFlow(Filter(sort = Graph.prefs.sort.value, descending = Graph.prefs.sortDescending.value))
     val selected = MutableStateFlow<Set<Long>>(emptySet())
+    /** The filter the list was last scrolled to the top for. */
+    var shown: Filter = filter.value
     private val settled = filter.debounce { if (it.text.isEmpty()) 0L else 180L }.distinctUntilChanged()
 
     val rows: Flow<PagingData<Entry>> = settled.flatMapLatest { f ->
@@ -140,7 +149,8 @@ class LibraryModel : ViewModel() {
             if (f.sort != "date") e else e.insertSeparators { a: Entry?, b: Entry? ->
                 val y = (b as? Entry.Row)?.r ?: return@insertSeparators null
                 val x = (a as? Entry.Row)?.r
-                if (x == null || dayOf(x.startedAt) != dayOf(y.startedAt)) Entry.Day(y.startedAt) else null
+                val day = dayOf(y.startedAt)
+                if (x == null || dayOf(x.startedAt) != day) Entry.Day(day, y.startedAt) else null
             }
         }
     }.cachedIn(viewModelScope)
@@ -167,11 +177,11 @@ fun LibraryScreen(open: (Long) -> Unit, go: (String) -> Unit, picked: Long, mode
     val lifted by remember { derivedStateOf { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 8 } }
     BackHandler(selected.isNotEmpty()) { model.selected.value = emptySet() }
     BackHandler(selected.isEmpty() && filter.text.isNotEmpty()) { model.filter.update { it.copy(text = "") } }
-    LaunchedEffect(filter) { list.scrollToItem(0) }
+    LaunchedEffect(filter) { if (model.shown != filter) { model.shown = filter; list.scrollToItem(0) } }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets.statusBars,
+        contentWindowInsets = WindowInsets.safeDrawing,
         snackbarHost = { SnackbarHost(LocalSnack.current) },
         floatingActionButton = {
             if (selected.isEmpty()) FloatingActionButton({ if (live == null) Graph.director.dictate() else Graph.director.toggle() }, containerColor = if (live == null) MaterialTheme.colorScheme.primary else voices.record, contentColor = if (live == null) MaterialTheme.colorScheme.onPrimary else Color.White) {
@@ -189,7 +199,7 @@ fun LibraryScreen(open: (Long) -> Unit, go: (String) -> Unit, picked: Long, mode
             LiveCard()
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), list, contentPadding = PaddingValues(bottom = 96.dp)) {
                 item(key = "status") { if (!filter.narrowed && selected.isEmpty()) StatusLine(go) }
-                items(rows.itemCount, key = rows.itemKey { when (it) { is Entry.Day -> "d${dayOf(it.at)}"; is Entry.Row -> it.r.id } }, contentType = { rows.peek(it)?.javaClass }) { i ->
+                items(rows.itemCount, key = rows.itemKey { when (it) { is Entry.Day -> "d${it.day}"; is Entry.Row -> it.r.id } }, contentType = { rows.peek(it)?.javaClass }) { i ->
                     when (val e = rows[i]) {
                         is Entry.Day -> DayHeader(e.at)
                         is Entry.Row -> LibraryRow(e.r, e.r.id in selected, picked == e.r.id, selected.isNotEmpty(), model, actions, open)
@@ -308,14 +318,14 @@ fun RecordingItem(r: RecordingRow, selected: Boolean, current: Boolean, click: (
                 }
                 if (r.direction != Direction.UNKNOWN) Spacer(Modifier.width(5.dp))
                 val app = if (r.kind == Kind.VOIP) remember(r.appPackage) { VoipApps.label(ctx, r.appPackage) }?.let { "$it · " }.orEmpty() else ""
-                Text(app + remember(r.startedAt) { time(r.startedAt) } + " · " + duration(r.durationMs), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium.mono, color = c.onSurfaceVariant)
+                Text(app + remember(r.startedAt) { time(r.startedAt) } + " · " + duration(r.durationMs), Modifier.weight(1f, false), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium.mono, color = c.onSurfaceVariant)
                 if (r.transcribed || !r.note.isNullOrEmpty()) Icon(Icons.AutoMirrored.Rounded.Notes, stringResource(R.string.t_has_a_note_or_transcript), Modifier.padding(start = 6.dp).size(15.dp), c.onSurfaceVariant)
                 if (r.health == Health.SILENT || r.health == Health.ONE_SIDED) Icon(Icons.Rounded.Warning, stringResource(R.string.t_sound_may_be_missing), Modifier.padding(start = 6.dp).size(15.dp), voices.warn)
             }
         }
         if (play != null) {
-            val s by Graph.player.state.collectAsStateWithLifecycle()
-            val on = s.id == r.id && s.playing
+            // Only the row that is played may react to the running position.
+            val on by remember(r.id) { Graph.player.state.map { it.id == r.id && it.playing }.distinctUntilChanged() }.collectAsStateWithLifecycle(false)
             IconButton(play) { Icon(if (on) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, if (on) stringResource(R.string.t_pause) else stringResource(R.string.t_play), tint = c.onSurfaceVariant) }
         }
     }
@@ -326,7 +336,7 @@ private fun SelectBar(sel: Set<Long>, model: LibraryModel, actions: RowActions) 
     val ids = sel.toList()
     fun done() { model.selected.value = emptySet() }
     IconButton(::done) { Icon(Icons.Rounded.Close, stringResource(R.string.t_end_selection)) }
-    Text("${sel.size}", Modifier.weight(1f).padding(start = 8.dp), style = MaterialTheme.typography.titleLarge.mono)
+    Text("${sel.size}", Modifier.weight(1f).padding(start = 8.dp), maxLines = 1, style = MaterialTheme.typography.titleLarge.mono)
     IconButton({ model.all() }) { Icon(Icons.Rounded.SelectAll, stringResource(R.string.t_select_all)) }
     IconButton({ actions.star(ids, true); done() }) { Icon(Icons.Rounded.Star, stringResource(R.string.t_star)) }
     if (Graph.transcriber.current != null) IconButton({ Graph.transcriber.enqueue(ids); done() }) { Icon(Icons.AutoMirrored.Rounded.Notes, stringResource(R.string.t_write_down)) }
@@ -340,7 +350,7 @@ class RowActions(private val ctx: Context, private val scope: kotlinx.coroutines
     fun trash(ids: List<Long>) {
         scope.launch {
             if (Graph.player.state.value.id in ids) Graph.player.close()
-            Graph.library.trash(ids)
+            withContext(NonCancellable) { Graph.library.trash(ids) }
             snack.currentSnackbarData?.dismiss()
             if (snack.showSnackbar(deleted(ids.size), undo, duration = SnackbarDuration.Short) == SnackbarResult.ActionPerformed) Graph.library.restore(ids)
         }
@@ -352,7 +362,7 @@ class RowActions(private val ctx: Context, private val scope: kotlinx.coroutines
 @Composable
 fun rememberRowActions(): RowActions {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val scope = LocalMainScope.current
     val snack = LocalSnack.current
     val one = stringResource(R.string.t_moved_to_trash)
     val many = stringResource(R.string.t_x_moved_to_trash)
@@ -423,17 +433,30 @@ private fun MiniPlayer(open: (Long) -> Unit) {
 fun TrashScreen(back: () -> Unit, open: (Long) -> Unit) {
     val rows = remember { Pager(PagingConfig(60, enablePlaceholders = false)) { Graph.db.recordings().page(Filter(trash = true).rows()) }.flow }.collectAsLazyPagingItems()
     val usage by remember { Graph.db.recordings().trashUsage() }.collectAsStateWithLifecycle(null)
-    val scope = rememberCoroutineScope()
+    val scope = LocalMainScope.current
+    val snack = LocalSnack.current
     val ctx = LocalContext.current
     var empty by remember { mutableStateOf(false) }
     var one by remember { mutableStateOf<RecordingRow?>(null) }
+    var stuck by remember { mutableStateOf<List<Long>>(emptyList()) }
+    val failed = stringResource(R.string.t_some_files_could_not_be_deleted)
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r -> if (r.resultCode == android.app.Activity.RESULT_OK) scope.launch { Graph.library.erase(stuck) } }
+    fun erase(ids: suspend () -> List<Long>) {
+        scope.launch {
+            val left = Graph.library.erase(ids()).ifEmpty { return@launch }
+            stuck = left
+            val media = if (Build.VERSION.SDK_INT >= 30) Graph.library.mediaUris(left) else emptyList()
+            if (media.isEmpty() || Build.VERSION.SDK_INT < 30) snack.showSnackbar(failed)
+            else runCatching { ask.launch(IntentSenderRequest.Builder(MediaStore.createDeleteRequest(ctx.contentResolver, media.take(2000))).build()) }.onFailure { snack.showSnackbar(failed) }
+        }
+    }
     Page(stringResource(R.string.t_trash), back, { if ((usage?.count ?: 0) > 0) androidx.compose.material3.TextButton({ empty = true }) { Text(stringResource(R.string.t_empty)) } }) {
         item { Text(stringResource(R.string.t_recordings_stay_here_for_x_days, Graph.prefs.trashDays.value), color = MaterialTheme.colorScheme.onSurfaceVariant) }
         items(rows.itemCount, key = rows.itemKey { it.id }) { i -> rows[i]?.let { r -> Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) { RecordingItem(r, false, false, { one = r }, { one = r }, null) } } }
         if (usage?.count == 0) item { Empty(Icons.Rounded.CheckCircle, stringResource(R.string.t_the_trash_is_empty), stringResource(R.string.t_deleted_recordings_are_kept_here_for)) }
     }
-    if (empty) Ask(stringResource(R.string.t_delete_everything_in_the_trash), stringResource(R.string.t_x_recordings_x_this_cannot_be, usage?.count ?: 0, size(ctx, usage?.bytes ?: 0)), stringResource(R.string.t_delete), { empty = false }, danger = true) { empty = false; Graph.scope.launch { Graph.library.erase(Graph.db.recordings().ids(Filter(trash = true).ids())) } }
+    if (empty) Ask(stringResource(R.string.t_delete_everything_in_the_trash), stringResource(R.string.t_x_recordings_x_this_cannot_be, usage?.count ?: 0, size(ctx, usage?.bytes ?: 0)), stringResource(R.string.t_delete), { empty = false }, danger = true) { empty = false; erase { Graph.db.recordings().ids(Filter(trash = true).ids()) } }
     one?.let { r -> Ask(title(ctx, r.kind, r.name, r.number, r.appPackage), dateTime(r.startedAt) + " · " + duration(r.durationMs), stringResource(R.string.t_restore), { one = null }, extra = {
-        androidx.compose.material3.TextButton({ one = null; scope.launch { Graph.library.erase(listOf(r.id)) } }) { Text(stringResource(R.string.t_delete_for_good), color = MaterialTheme.colorScheme.error) }
+        androidx.compose.material3.TextButton({ one = null; erase { listOf(r.id) } }) { Text(stringResource(R.string.t_delete_for_good), color = MaterialTheme.colorScheme.error) }
     }) { one = null; scope.launch { Graph.library.restore(listOf(r.id)) } } }
 }

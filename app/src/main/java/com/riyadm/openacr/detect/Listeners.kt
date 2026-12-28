@@ -51,16 +51,19 @@ object AudioModeWatch {
         if (holders++ > 0) return
         val am = ctx.applicationContext.audioManager
         fun report() = Graph.brain.onAudioMode(am.mode, null, CallBrain.Via.SYSTEM)
+        // Some versions report the end of a mode only a little after the last sound stopped.
+        val later = Runnable { report() }
+        fun soon() { report(); Graph.brain.onMicrophone(); main.removeCallbacks(later); main.postDelayed(later, 1000) }
+        val r = object : AudioManager.AudioRecordingCallback() { override fun onRecordingConfigChanged(c: MutableList<AudioRecordingConfiguration>?) = soon() }
+        am.registerAudioRecordingCallback(r, main)
         if (Build.VERSION.SDK_INT >= 31) {
             val l = AudioManager.OnModeChangedListener { report() }
             am.addOnModeChangedListener({ main.post(it) }, l)
-            stop = { am.removeOnModeChangedListener(l) }
+            stop = { am.removeOnModeChangedListener(l); am.unregisterAudioRecordingCallback(r); main.removeCallbacks(later) }
         } else {
-            val r = object : AudioManager.AudioRecordingCallback() { override fun onRecordingConfigChanged(c: MutableList<AudioRecordingConfiguration>?) = report() }
-            val p = object : AudioManager.AudioPlaybackCallback() { override fun onPlaybackConfigChanged(c: MutableList<AudioPlaybackConfiguration>?) = report() }
-            am.registerAudioRecordingCallback(r, main)
+            val p = object : AudioManager.AudioPlaybackCallback() { override fun onPlaybackConfigChanged(c: MutableList<AudioPlaybackConfiguration>?) = soon() }
             am.registerAudioPlaybackCallback(p, main)
-            stop = { am.unregisterAudioRecordingCallback(r); am.unregisterAudioPlaybackCallback(p) }
+            stop = { am.unregisterAudioRecordingCallback(r); am.unregisterAudioPlaybackCallback(p); main.removeCallbacks(later) }
         }
         main.post { Graph.brain.resync() }
     }

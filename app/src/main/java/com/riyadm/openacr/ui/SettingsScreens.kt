@@ -1,5 +1,6 @@
 package com.riyadm.openacr.ui
 
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import android.Manifest
 import android.content.Intent
@@ -175,7 +176,7 @@ fun SoundSettings(back: () -> Unit) {
                 Item(stringResource(R.string.t_automatic_is_best), stringResource(R.string.t_openacr_tries_what_this_phone_offers))
                 for ((phone, pref) in listOf(true to p.phoneSource, false to p.voipSource)) {
                     val v by pref.state()
-                    val list = Ladder.order(phone, a?.uplink != false, a?.downlink != false, a?.call != false, a?.app != false, engine, sdk)
+                    val list = Ladder.order(phone, a == null || a.phoneBothSides || a.uplink, a?.app != false, engine, sdk)
                     Divide(); Choose(if (phone) stringResource(R.string.t_phone_calls) else stringResource(R.string.t_calls_in_apps), v, listOf("auto" to stringResource(R.string.t_automatic)) + list.map { it.id to rungName(it) }) { pref.value = it }
                 }
             }
@@ -288,8 +289,9 @@ private fun ShakeProbe(level: Int, hit: () -> Unit) {
 fun StorageSettings(back: () -> Unit, go: (String) -> Unit) {
     val p = Graph.prefs
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val scope = LocalMainScope.current
     val snack = LocalSnack.current
+    val job by Graph.library.job.collectAsStateWithLifecycle()
     val folder by p.folder.state()
     val template by p.nameTemplate.state()
     val clean by p.cleanupDays.state()
@@ -298,24 +300,26 @@ fun StorageSettings(back: () -> Unit, go: (String) -> Unit) {
     val usage by remember { Graph.db.recordings().usage() }.collectAsStateWithLifecycle(null)
     var edit by remember { mutableStateOf(false) }
     var move by remember { mutableStateOf(false) }
-    var progress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     val found = stringResource(R.string.t_x_recordings_added)
     val moved = stringResource(R.string.t_x_recordings_moved)
     val exported = stringResource(R.string.t_saved)
     val imported = stringResource(R.string.t_settings_and_details_of_x_recordings)
     val keep = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-    fun work(block: suspend () -> String) { scope.launch { try { val m = block(); progress = null; snack.showSnackbar(m) } catch (e: Exception) { progress = null; snack.showSnackbar(e.message ?: "Error") } } }
+    val noPicker = stringResource(R.string.t_this_phone_has_no_app_for)
+    fun say(m: String) { scope.launch { snack.showSnackbar(m) } }
+    fun work(block: suspend ((Int, Int) -> Unit) -> String) = Graph.library.work(::say, block)
+    fun safely(open: () -> Unit) { runCatching(open).onFailure { say(noPicker) } }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u -> if (u != null) { runCatching { ctx.contentResolver.takePersistableUriPermission(u, keep) }; p.folder.value = u.toString(); if ((usage?.count ?: 0) > 0) move = true } }
-    val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u -> if (u != null) { runCatching { ctx.contentResolver.takePersistableUriPermission(u, keep) }; work { found.format(Graph.library.importFolder(u) { a, b -> progress = a to b }) } } }
-    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/gzip")) { u -> if (u != null) work { Graph.library.exportData(u); exported } }
-    val load = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) work { imported.format(Graph.library.importData(u)) } }
-    val ask = rememberPermission { work { found.format(Graph.library.rescan { a, b -> progress = a to b }) } }
+    val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u -> if (u != null) { runCatching { ctx.contentResolver.takePersistableUriPermission(u, keep) }; work { found.format(Graph.library.importFolder(u, it)) } } }
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/gzip")) { u -> if (u != null) work { Graph.library.exportData(u, it); exported } }
+    val load = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) work { imported.format(Graph.library.importData(u, it)) } }
+    val ask = rememberPermission { work { found.format(Graph.library.rescan(it)) } }
     Page(stringResource(R.string.t_storage), back) {
-        progress?.let { (a, b) -> item { Column { Text("$a / $b", style = MaterialTheme.typography.labelLarge.mono); LinearProgressIndicator({ if (b > 0) a.toFloat() / b else 0f }, Modifier.fillMaxWidth()) } } }
-        item { Group { Item(stringResource(R.string.t_x_recordings, usage?.count ?: 0), size(ctx, usage?.bytes ?: 0) + " · " + duration(usage?.durationMs ?: 0)); Divide(); Item(stringResource(R.string.t_trash), null, onClick = { go("trash") }) } }
+        job?.let { j -> item { Column { Text("${j.done} / ${j.total}", style = MaterialTheme.typography.labelLarge.mono); LinearProgressIndicator({ if (j.total > 0) j.done.toFloat() / j.total else 0f }, Modifier.fillMaxWidth()) } } }
+        item { Group { Item(pluralStringResource(R.plurals.recordings, usage?.count ?: 0, usage?.count ?: 0), size(ctx, usage?.bytes ?: 0) + " · " + duration(usage?.durationMs ?: 0)); Divide(); Item(stringResource(R.string.t_trash), null, onClick = { go("trash") }) } }
         item {
             Group(stringResource(R.string.t_where_recordings_go)) {
-                Item(stringResource(R.string.t_folder), remember(folder) { Graph.library.store.label }, onClick = { pick.launch(null) })
+                Item(stringResource(R.string.t_folder), remember(folder) { Graph.library.store.label }, onClick = { safely { pick.launch(null) } })
                 if (folder.isNotEmpty()) { Divide(); Item(stringResource(R.string.t_use_the_standard_folder), null, onClick = { p.folder.value = ""; if ((usage?.count ?: 0) > 0) move = true }) }
                 Divide(); Item(stringResource(R.string.t_file_names), remember(template) { Names.file(template, Recording(uri = "", fileName = "", kind = Kind.PHONE, direction = Direction.IN, number = "+1 555 0100", name = "Anna", startedAt = 1767225600000, durationMs = 0, sizeBytes = 0, mime = ""), null) }, onClick = { edit = true })
             }
@@ -329,19 +333,19 @@ fun StorageSettings(back: () -> Unit, go: (String) -> Unit) {
         }
         item {
             Group(stringResource(R.string.t_bring_in_recordings)) {
-                Item(stringResource(R.string.t_import_a_folder), stringResource(R.string.t_also_reads_cube_acr_folders_with), onClick = { import.launch(null) }); Divide()
+                Item(stringResource(R.string.t_import_a_folder), stringResource(R.string.t_also_reads_cube_acr_folders_with), onClick = { safely { import.launch(null) } }); Divide()
                 Item(stringResource(R.string.t_find_recordings_of_an_earlier_installation), Graph.library.store.standard.path.substringAfter("/0/"), onClick = { ask(arrayOf(if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE)) })
             }
         }
         item {
             Group(stringResource(R.string.t_move_to_another_phone)) {
-                Item(stringResource(R.string.t_save_settings_and_details), stringResource(R.string.t_rules_names_notes_marks_and_transcripts), onClick = { save.launch("openacr-data.json.gz") }); Divide()
-                Item(stringResource(R.string.t_restore_settings_and_details), stringResource(R.string.t_import_the_recordings_first), onClick = { load.launch(arrayOf("*/*")) })
+                Item(stringResource(R.string.t_save_settings_and_details), stringResource(R.string.t_rules_names_notes_marks_and_transcripts), onClick = { safely { save.launch("openacr-data.json.gz") } }); Divide()
+                Item(stringResource(R.string.t_restore_settings_and_details), stringResource(R.string.t_import_the_recordings_first), onClick = { safely { load.launch(arrayOf("*/*")) } })
             }
         }
     }
     if (edit) AskText(stringResource(R.string.t_file_names), template, stringResource(R.string.t_pattern), text = stringResource(R.string.t_you_can_use) + Names.tokens.joinToString(" ") { "{$it}" }, dismiss = { edit = false }) { p.nameTemplate.value = it.ifBlank { p.nameTemplate.default } }
-    if (move) Ask(stringResource(R.string.t_move_your_recordings_too), stringResource(R.string.t_all_x_recordings_can_be_moved, usage?.count ?: 0), stringResource(R.string.t_move), { move = false }) { move = false; work { moved.format(Graph.library.moveAll { a, b -> progress = a to b }) } }
+    if (move) Ask(stringResource(R.string.t_move_your_recordings_too), stringResource(R.string.t_all_x_recordings_can_be_moved, usage?.count ?: 0), stringResource(R.string.t_move), { move = false }) { move = false; work { moved.format(Graph.library.moveAll(it)) } }
 }
 
 @Composable

@@ -30,16 +30,33 @@
     <string name="warn_title">Check the recording of %1$s</string>
     <string name="warn_silent">No voices were captured.</string>
     <string name="warn_one_sided">Only one side of the call was captured.</string>
+    <string name="warn_mic_only">Only your microphone could be used. The other side may be quiet.</string>
+    <string name="notif_saving">Saving the recording…</string>
     <string name="warn_next">OpenACR will use another method next time. Tap to see what else helps.</string>
     <plurals name="missed_calls">
         <item quantity="one">A call was not recorded</item>
         <item quantity="other">%1$d calls were not recorded</item>
+    </plurals>
+    <plurals name="recordings">
+        <item quantity="one">%1$d recording</item>
+        <item quantity="other">%1$d recordings</item>
+    </plurals>
+    <plurals name="copied">
+        <item quantity="one">%1$d recording copied</item>
+        <item quantity="other">%1$d recordings copied</item>
+    </plurals>
+    <plurals name="people_with_rule">
+        <item quantity="one">%1$d person has a rule of their own</item>
+        <item quantity="other">%1$d people have a rule of their own</item>
     </plurals>
     <string name="missed_text">Tap to find out why and fix it.</string>
     <string name="engine_down">The recording engine is off</string>
     <string name="engine_down_text">Calls may only have your side until it is started again. Tap to fix.</string>
     <string name="announce_incoming">Call from %1$s</string>
     <string name="need_passphrase">These files are encrypted. Enter the passphrase first.</string>
+    <string name="need_passphrase_backup">Encryption is on, but this phone does not know the passphrase. Enter it under Backup.</string>
+    <string name="file_missing">%1$s is missing</string>
+    <string name="update_confirm">Tap to finish the update</string>
     <string name="backing_up">Backing up to %1$s</string>
     <string name="update_ready">OpenACR %1$s is available</string>
     <string name="update_tap">Tap to see what is new and install it.</string>
@@ -49,6 +66,7 @@
     <string name="model_fast">All languages, quick</string>
     <string name="model_balanced">All languages, balanced</string>
     <string name="model_best">All languages, most accurate</string>
+    <string name="not_our_file">This is not a file saved by OpenACR.</string>
     <string name="no_space">There is not enough free space.</string>
     <string name="no_model">Choose a speech model first.</string>
     <string name="transcribing">Writing down recordings</string>
@@ -263,7 +281,7 @@
     <string name="t_connect">Connect</string>
     <string name="t_pair_with_your_phone">Pair with your phone</string>
     <string name="t_no_root_and_no_computer_needed">No root and no computer needed</string>
-    <string name="t_uses_androids_own_wireless_debugging_once">Uses Android\'s own wireless debugging once. Afterwards it can stay off.</string>
+    <string name="t_uses_androids_own_wireless_debugging_once">Uses Android\'s own wireless debugging once. After that it may be off again, only USB debugging has to stay on.</string>
     <string name="t_connect_to_wi_fi">Connect to Wi-Fi</string>
     <string name="t_any_network_will_do_nothing_is">Any network will do. Nothing is sent over it.</string>
     <string name="t_open_wi_fi">Open Wi-Fi</string>
@@ -615,4 +633,11 @@
     <string name="t_close">Close</string>
     <string name="t_listen">Listen</string>
     <string name="t_fix_all">Fix all</string>
+    <string name="t_microphone_only_the_other_side_may">Microphone only, the other side may be quiet</string>
+    <string name="t_phone_line_opened_in_stereo">Phone line, opened in stereo</string>
+    <string name="t_all_app_sound_and_microphone">All app sound and microphone</string>
+    <string name="t_this_phone_has_no_app_for">This phone has no app for choosing files and folders.</string>
+    <string name="t_change_sign_in_or_address">Change sign-in or address</string>
+    <string name="t_some_files_could_not_be_deleted">Some files could not be deleted. They may belong to an earlier installation.</string>
+    <string name="t_recording_controls">Recording controls</string>
 </resources>

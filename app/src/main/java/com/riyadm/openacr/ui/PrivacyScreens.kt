@@ -30,6 +30,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -43,15 +44,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.riyadm.openacr.Graph
 import com.riyadm.openacr.R
 import com.riyadm.openacr.util.Secrets
+import com.riyadm.openacr.widget.HomeWidget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -107,13 +111,13 @@ fun LockScreen() {
         Spacer(Modifier.height(20.dp))
         Row(Modifier.height(16.dp), Arrangement.spacedBy(12.dp)) { repeat(PinLength.of()) { Box(Modifier.size(14.dp).background(if (it < typed.length) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape)) } }
         Spacer(Modifier.height(28.dp))
-        for (row in listOf("123", "456", "789", "f0b")) Row(Modifier.padding(vertical = 7.dp), Arrangement.spacedBy(20.dp)) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) { for (row in listOf("123", "456", "789", "f0b")) Row(Modifier.padding(vertical = 7.dp), Arrangement.spacedBy(20.dp)) {
             for (c in row) when (c) {
                 'f' -> Key(if (finger) ({ ask() }) else null) { if (finger) Icon(Icons.Rounded.Fingerprint, stringResource(R.string.t_use_fingerprint_or_face)) }
                 'b' -> Key({ typed = typed.dropLast(1) }) { Icon(Icons.AutoMirrored.Rounded.Backspace, stringResource(R.string.t_delete_digit)) }
                 else -> Key({ key(c) }, true) { Text("$c", style = MaterialTheme.typography.headlineSmall) }
             }
-        }
+        } }
     }
 }
 
@@ -137,11 +141,12 @@ fun PrivacySettings(back: () -> Unit) {
     val background = rememberPermission()
     val ask = rememberPermission { if (Graph.geo.allowed) { p.geotag.value = true; if (Build.VERSION.SDK_INT >= 29) background(arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION)) } }
     val snack = LocalSnack.current
+    val main = LocalMainScope.current
     val refreshed = stringResource(R.string.t_x_addresses_updated)
     Page(stringResource(R.string.t_privacy_and_lock), back) {
         item {
             Group(stringResource(R.string.t_lock)) {
-                Toggle(stringResource(R.string.t_lock_openacr_with_a_pin), stringResource(R.string.t_also_hides_it_from_screenshots_and), pin.isNotEmpty()) { on -> if (on) set = true else { p.pin.value = ""; p.pinFails.value = 0 } }
+                Toggle(stringResource(R.string.t_lock_openacr_with_a_pin), stringResource(R.string.t_also_hides_it_from_screenshots_and), pin.isNotEmpty()) { on -> if (on) set = true else { p.pin.value = ""; p.pinFails.value = 0; HomeWidget.refresh(ctx) } }
                 if (pin.isNotEmpty()) {
                     Divide(); Item(stringResource(R.string.t_change_pin), null, onClick = { set = true })
                     if (biometricReady(ctx)) { Divide(); Toggle(stringResource(R.string.t_fingerprint_or_face), null, p.biometric) }
@@ -155,7 +160,7 @@ fun PrivacySettings(back: () -> Unit) {
                 Toggle(stringResource(R.string.t_remember_where_calls_took_place), stringResource(R.string.t_kept_only_on_this_phone), geo) { on -> if (!on) p.geotag.value = false else if (Graph.geo.allowed) p.geotag.value = true else ask(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)) }
                 if (geo) {
                     Divide(); Toggle(stringResource(R.string.t_save_power), stringResource(R.string.t_use_the_last_known_place_instead), p.geoPassive)
-                    Divide(); Item(stringResource(R.string.t_look_up_addresses_again), stringResource(R.string.t_for_example_after_changing_the_phones), onClick = { scope.launch { val n = Graph.geo.refreshAll(); snack.showSnackbar(refreshed.format(n)) } })
+                    Divide(); Item(stringResource(R.string.t_look_up_addresses_again), stringResource(R.string.t_for_example_after_changing_the_phones), onClick = { Graph.library.work({ m -> main.launch { snack.showSnackbar(m) } }) { refreshed.format(Graph.geo.refreshAll()) } })
                 }
             }
         }
@@ -167,6 +172,6 @@ fun PrivacySettings(back: () -> Unit) {
         Ask(stringResource(R.string.t_choose_a_pin), stringResource(R.string.t_4_to_12_digits), stringResource(R.string.t_save), { set = false }, enabled = ok, extra = {
             OutlinedTextField(a, { a = it.filter(Char::isDigit).take(12) }, label = { Text(stringResource(R.string.t_pin)) }, singleLine = true, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
             OutlinedTextField(b, { b = it.filter(Char::isDigit).take(12) }, label = { Text(stringResource(R.string.t_again)) }, singleLine = true, isError = b.isNotEmpty() && !a.startsWith(b), visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
-        }) { val v = a; set = false; scope.launch { val h = withContext(Dispatchers.Default) { "${v.length}#" + Secrets.hashPin(v) }; Lock.open.value = true; p.pin.value = h; p.pinFails.value = 0 } }
+        }) { val v = a; set = false; scope.launch { val h = withContext(Dispatchers.Default) { "${v.length}#" + Secrets.hashPin(v) }; Lock.open.value = true; p.pin.value = h; p.pinFails.value = 0; HomeWidget.refresh(ctx) } }
     }
 }

@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioManager
@@ -18,6 +19,7 @@ import android.os.Looper
 import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.system.Os
 import android.util.Log
 import com.riyadm.openacr.record.Rung
 import java.io.File
@@ -34,7 +36,9 @@ class RecorderDaemon(private val pkg: String, private val appUid: Int, private v
     private val main = Handler(Looper.getMainLooper())
     private val audio = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val sources = Sources(ctx)
-    private val spoolDir = File(if (Process.myUid() == 0 || Process.myUid() == 2000) "/data/local/tmp/openacr" else ctx.cacheDir.path).apply { mkdirs() }
+    /** Other apps may look into the shell's folder, so this one is closed to everybody else. One per installation, for phones with several users. */
+    private val spoolDir = File("/data/local/tmp/openacr-$appUid").apply { mkdirs(); runCatching { Os.chmod(path, 448) /* 0700 */ }.onFailure { Log.w(ShellEnv.TAG, "spool folder", it) } }
+    private val startLock = Any()
     private var capture: Capture? = null
     private var client: IBinder? = null
     private var callback: IDaemonCallback? = null
@@ -59,20 +63,20 @@ class RecorderDaemon(private val pkg: String, private val appUid: Int, private v
     private fun checkMode(now: Int) {
         val owner = if (now == AudioManager.MODE_IN_COMMUNICATION) callingApp() else null
         if (now == mode && (owner == null || owner == lastOwner)) return
-        val was = mode
         mode = now
         lastOwner = owner
         val inCall = now == AudioManager.MODE_IN_CALL || now == AudioManager.MODE_IN_COMMUNICATION
         runCatching { callback?.onCallAudio(now, owner) }
-        if (inCall) ShellEnv.startForegroundService(
-            Intent(ACTION_CALL_AUDIO).setComponent(ComponentName(pkg, "$APP_NS.record.RecordingService")).putExtra("mode", now).putExtra("package", owner), user,
-        )
-        if (!inCall && was != now) main.postDelayed({
-            // Nobody is left to end a recording whose app is gone, so the end of the call does it.
-            val c = synchronized(this) { capture }
-            if (c != null && c.orphaned && audio.mode.let { it != AudioManager.MODE_IN_CALL && it != AudioManager.MODE_IN_COMMUNICATION }) stopInternal()
-        }, 2500)
+        if (inCall) {
+            if (!installed()) return quitForGood()
+            // Carries the connection along, because an app that was force-stopped missed every announcement.
+            val i = Intent(ACTION_CALL_AUDIO).setComponent(ComponentName(pkg, "$APP_NS.record.RecordingService")).putExtra("mode", now).putExtra("package", owner)
+            if (announcer != null) i.putExtra("daemon", Bundle().apply { putBinder("binder", this@RecorderDaemon) })
+            ShellEnv.startForegroundService(i, user)
+        }
     }
+
+    private fun inCall() = audio.mode.let { it == AudioManager.MODE_IN_CALL || it == AudioManager.MODE_IN_COMMUNICATION }
 
     /** The app that is holding the conversation: the one using the microphone or the call speaker. */
     private fun callingApp(): String? {
@@ -115,26 +119,44 @@ class RecorderDaemon(private val pkg: String, private val appUid: Int, private v
         synchronized(this) { if (client !== token) return; client = null; callback = null }
         Log.i(ShellEnv.TAG, "app process ended")
         for (d in longArrayOf(1500, 10_000, 40_000, 120_000)) main.postDelayed({
-            if (synchronized(this) { client } == null) { if (installed()) announcer?.invoke() else quit() }
+            if (synchronized(this) { client } == null) { if (installed()) announcer?.invoke() else quitForGood() }
         }, d)
     }
 
-    private fun installed() = runCatching { ctx.packageManager.getPackageUid(pkg, 0) == appUid }.getOrElse { it !is PackageManager.NameNotFoundException }
+    /** Asks about the app's own user, which is not always the first one on the phone. */
+    private fun installed(): Boolean = try {
+        val pm = ctx.packageManager
+        val uid = runCatching { pm.javaClass.getMethod("getPackageUidAsUser", String::class.java, Int::class.javaPrimitiveType).invoke(pm, pkg, user) as Int }
+            .getOrElse { if ((it.cause ?: it) is PackageManager.NameNotFoundException) -1 else pm.getPackageUid(pkg, 0) }
+        uid == appUid || uid != -1 && user != 0
+    } catch (_: PackageManager.NameNotFoundException) { false } catch (_: Exception) { true }
 
-    override fun start(session: String, rung: String, rate: Int): ParcelFileDescriptor = guarded {
-        require(session.matches(SAFE)) { "session" }
-        require(rate in 8000..48000) { "rate" }
-        stopInternal()
-        val (read, write) = ParcelFileDescriptor.createPipe()
-        try {
-            val out = ParcelFileDescriptor.AutoCloseOutputStream(write)
-            val c = Capture(sources, session, Rung.of(rung) ?: error("rung"), rate, out, spoolDir) { ended -> synchronized(this) { if (capture === ended) capture = null } }
-            synchronized(this) { capture = c }
-        } catch (t: Throwable) { runCatching { read.close() }; runCatching { write.close() }; throw t }
-        read
+    private fun packageInfo(): PackageInfo {
+        val pm = ctx.packageManager
+        return runCatching { pm.javaClass.getMethod("getPackageInfoAsUser", String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType).invoke(pm, pkg, 0, user) as PackageInfo }.getOrElse { pm.getPackageInfo(pkg, 0) }
     }
 
-    override fun switchRung(rung: String) = guarded { synchronized(this) { capture }?.switch(Rung.of(rung) ?: error("rung")) ?: Unit }
+    /** The app was uninstalled: leave nothing behind. */
+    private fun quitForGood() { Log.i(ShellEnv.TAG, "app is gone"); runCatching { spoolDir.deleteRecursively() }; quit() }
+
+    override fun start(session: String, rung: String, rate: Int, nativeRate: Int): ParcelFileDescriptor = guarded {
+        require(session.matches(SAFE)) { "session" }
+        require(rate in 8000..48000 && nativeRate in 0..48000) { "rate" }
+        synchronized(startLock) {
+            stopInternal()
+            val (read, write) = ParcelFileDescriptor.createPipe()
+            try {
+                val out = ParcelFileDescriptor.AutoCloseOutputStream(write)
+                lateinit var c: Capture
+                val abandoned = { !inCall() && (c.orphaned || synchronized(this) { client } == null) }
+                c = Capture(sources, session, Rung.of(rung) ?: error("rung"), rate, nativeRate, out, spoolDir, { runCatching(abandoned).getOrDefault(false) }) { ended -> synchronized(this) { if (capture === ended) capture = null } }
+                synchronized(this) { capture = c }
+            } catch (t: Throwable) { runCatching { read.close() }; runCatching { write.close() }; throw t }
+            read
+        }
+    }
+
+    override fun switchRung(rung: String, nativeRate: Int) = guarded { synchronized(this) { capture }?.switch(Rung.of(rung) ?: error("rung"), nativeRate) ?: Unit }
     /** Only ends the named capture, so a call that ended cannot cut off the one that followed it. */
     override fun stop(session: String) { if (synchronized(this) { capture }?.session == session) stopInternal() }
 
@@ -151,7 +173,7 @@ class RecorderDaemon(private val pkg: String, private val appUid: Int, private v
         putInt("sdk", Build.VERSION.SDK_INT)
         putInt("mode", audio.mode)
         for ((name, source) in listOf("uplink" to 2, "downlink" to 3, "call" to 4, "mic" to 6)) putBoolean(name, runCatching { sources.record(source, 16000).release() }.isSuccess)
-        putBoolean("app", runCatching { sources.appPlayback().let { (r, close) -> r.release(); close() } }.onFailure { Log.w(ShellEnv.TAG, "playback", it.cause ?: it) }.isSuccess)
+        putBoolean("app", runCatching { sources.appPlayback(false).let { (r, close) -> r.release(); close() } }.onFailure { Log.w(ShellEnv.TAG, "playback", it.cause ?: it) }.isSuccess)
     }
 
     override fun spools(): Array<String> = spoolDir.listFiles()?.filter { it.name.endsWith(".spool") && synchronized(this) { capture } == null }?.map { it.name }?.toTypedArray() ?: emptyArray()
@@ -192,7 +214,7 @@ class RecorderDaemon(private val pkg: String, private val appUid: Int, private v
     } catch (t: Throwable) { t.toString() }
 
     override fun relaunch() = guarded {
-        val info = ctx.packageManager.getPackageInfo(pkg, 0)
+        val info = packageInfo()
         ProcessBuilder("sh", "-c", DaemonMain.command(info.applicationInfo!!.sourceDir, pkg, appUid, DaemonMain.version(info))).start()
         Unit
     }

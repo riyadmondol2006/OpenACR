@@ -1,9 +1,15 @@
 package com.riyadm.openacr.data
 
+import android.content.ContentUris
 import android.content.Context
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.util.JsonReader
+import android.util.JsonWriter
 import androidx.core.net.toUri
 import androidx.room.withTransaction
 import com.riyadm.openacr.Graph
@@ -11,10 +17,12 @@ import com.riyadm.openacr.detect.CallInfo
 import com.riyadm.openacr.detect.VoipApps
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
@@ -29,9 +37,9 @@ class Library(private val ctx: Context) {
     suspend fun complete(info: CallInfo, durationMs: Long): CallInfo {
         var i = info
         if (i.kind == Kind.PHONE) {
-            var log = Graph.contacts.logged(i.startedAt)
+            var log = Graph.contacts.logged(i.startedAt, i.logAfter)
             // The phone writes its call log a moment after hanging up.
-            if (log == null && System.currentTimeMillis() - i.startedAt - durationMs < 15_000) repeat(4) { if (log == null) { delay(700); log = Graph.contacts.logged(i.startedAt) } }
+            if (log == null && System.currentTimeMillis() - i.startedAt - durationMs < 15_000) repeat(4) { if (log == null) { delay(700); log = Graph.contacts.logged(i.startedAt, i.logAfter) } }
             log?.let { l ->
                 val same = i.number == null || Names.key(i.number) == Names.key(l.number)
                 if (same) i = i.copy(number = i.number ?: l.number, name = i.name ?: l.name, direction = if (l.direction != Direction.UNKNOWN) l.direction else i.direction, sim = i.sim ?: l.sim)
@@ -41,7 +49,7 @@ class Library(private val ctx: Context) {
         return i
     }
 
-    suspend fun publish(file: File, draft: Recording, ext: String, marksMs: List<Long>, recovered: Boolean): Recording = withContext(Dispatchers.IO) {
+    suspend fun publish(file: File, draft: Recording, ext: String, marksMs: List<Long>, recovered: Boolean, outline: Pair<ByteArray, Int>? = null): Recording = withContext(Dispatchers.IO) {
         val saved = store.save(file, Names.file(prefs.nameTemplate.value, draft, VoipApps.label(ctx, draft.appPackage)), ext, draft.mime)
         val rule = draft.numberKey?.let { misc.rule(it) }
         val place = if (draft.kind != Kind.MIC || prefs.geotag.value) Graph.geo.take(draft.startedAt) else null
@@ -51,6 +59,7 @@ class Library(private val ctx: Context) {
             deletedAt = if (tooShort) System.currentTimeMillis() else 0,
         )
         val id = dao.insert(r)
+        if (id > 0 && outline != null) dao.save(Outline(id, outline.second, outline.first))
         if (marksMs.isNotEmpty()) dao.marks(marksMs.map { Mark(recordingId = id, posMs = it) })
         r.copy(id = id)
     }
@@ -59,27 +68,56 @@ class Library(private val ctx: Context) {
     suspend fun restore(ids: List<Long>) = ids.chunked(500).forEach { dao.trash(it, 0) }
 
     /** Deletes files for good. Entries whose file could not be removed stay, so nothing gets lost from view. */
-    suspend fun erase(ids: List<Long>): Int = withContext(Dispatchers.IO) {
-        var failed = 0
+    suspend fun erase(ids: List<Long>): List<Long> = withContext(Dispatchers.IO) {
+        val stuck = ArrayList<Long>()
         for (part in ids.chunked(200)) {
-            val gone = dao.getAll(part).filter { store.delete(it.uri).also { ok -> if (!ok) failed++ } }.map { it.id }
-            dao.delete(gone)
+            val (gone, left) = dao.getAll(part).partition { store.delete(it.uri) }
+            dao.delete(gone.map { it.id })
+            stuck += left.map { it.id }
         }
-        failed
+        stuck
+    }
+
+    /** Files of an earlier installation belong to nobody. Android deletes them after asking the user, given these addresses. */
+    suspend fun mediaUris(ids: List<Long>): List<Uri> = withContext(Dispatchers.IO) {
+        val out = ArrayList<Uri>()
+        for (r in ids.chunked(200).flatMap { dao.getAll(it) }) {
+            val path = r.uri.toUri().takeIf { it.scheme == "file" }?.path ?: continue
+            val media = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            @Suppress("DEPRECATION")
+            runCatching { ctx.contentResolver.query(media, arrayOf(MediaStore.Audio.Media._ID), "${MediaStore.Audio.Media.DATA} = ?", arrayOf(path), null)?.use { if (it.moveToFirst()) out += ContentUris.withAppendedId(media, it.getLong(0)) } }
+        }
+        out
+    }
+
+    // Long jobs go on when their screen is left.
+
+    class Job(val done: Int, val total: Int)
+    val job = MutableStateFlow<Job?>(null)
+
+    /** Runs one long job at a time and passes its result, or the error, to [say]. */
+    fun work(say: (String) -> Unit, block: suspend ((Int, Int) -> Unit) -> String) {
+        if (job.value != null) return
+        job.value = Job(0, 0)
+        Graph.scope.launch { val m = try { block { a, b -> job.value = Job(a, b) } } catch (e: Exception) { e.message ?: e.javaClass.simpleName } catch (_: OutOfMemoryError) { ctx.getString(com.riyadm.openacr.R.string.no_space) } finally { job.value = null }; say(m) }
     }
 
     /** Applies the storage rules the user set: trash, age and total size. Starred recordings are never touched. */
     suspend fun cleanup() = withContext(Dispatchers.IO) {
         val day = 86_400_000L
         val now = System.currentTimeMillis()
-        prefs.cleanupDays.value.takeIf { it > 0 }?.let { trash(dao.olderThan(now - it * day)) }
+        // With a backup set up, only what was already copied may go. Otherwise a week without Wi-Fi would cost recordings.
+        val safe: Set<Long>? = if (misc.activeTargets().any { !it.starredOnly && it.type != "email" }) misc.copied().toHashSet() else null
+        fun ok(id: Long) = safe == null || id in safe
+        prefs.cleanupDays.value.takeIf { it > 0 }?.let { trash(dao.olderThan(now - it * day).filter(::ok)) }
         val max = prefs.maxSizeMb.value * 1_000_000L
         if (max > 0) {
             var over = Graph.db.query("SELECT COALESCE(SUM(sizeBytes),0) FROM recordings WHERE deletedAt = 0", null).use { it.moveToFirst(); it.getLong(0) } - max
+            var at = 0L
             while (over > 0) {
-                val old = dao.oldest().ifEmpty { break }
+                val old = dao.oldest(at).ifEmpty { break }
                 val pick = ArrayList<Long>()
-                for (r in old) { if (over <= 0) break; pick += r.id; over -= r.sizeBytes }
+                for (r in old) { if (over <= 0) break; at = r.startedAt; if (ok(r.id)) { pick += r.id; over -= r.sizeBytes } }
                 trash(pick)
             }
         }
@@ -148,6 +186,9 @@ class Library(private val ctx: Context) {
         return added
     }
 
+    /** Makes an entry for a file that came back from a backup, from its name and content. */
+    suspend fun describe(s: Store.Saved): Recording = describe(Found(s.uri, s.name, s.size, System.currentTimeMillis()), null).first
+
     private suspend fun describe(f: Found, cube: JSONObject?): Pair<Recording, List<Long>> {
         val base = f.name.substringBeforeLast('.')
         val p = Names.parse(base)
@@ -156,6 +197,9 @@ class Library(private val ctx: Context) {
         val name = Graph.contacts.find(num)?.name ?: n
         var length = 0L
         var mime: String? = null
+        var channels = 1
+        // Two channels only mean two sides in files this app wrote.
+        if (cube == null && p.at != null && !base.contains('_')) runCatching { val x = MediaExtractor(); try { store.descriptor(f.uri).use { x.setDataSource(it.fileDescriptor) }; channels = x.getTrackFormat(0).getInteger(MediaFormat.KEY_CHANNEL_COUNT) } finally { x.release() } }
         val m = MediaMetadataRetriever()
         runCatching {
             store.descriptor(f.uri).use { m.setDataSource(it.fileDescriptor) }
@@ -168,7 +212,7 @@ class Library(private val ctx: Context) {
         val r = Recording(
             uri = f.uri, fileName = f.name, kind = p.kind, appPackage = p.app,
             direction = when (cube?.optString("direction")?.lowercase()) { "in", "incoming" -> Direction.IN; "out", "outgoing" -> Direction.OUT; else -> p.direction },
-            number = num, numberKey = Names.key(num), name = name, sortName = (name ?: num.orEmpty()).lowercase(), startedAt = p.at?.takeIf { it > 0 } ?: f.modified, durationMs = length, sizeBytes = f.size,
+            number = num, numberKey = Names.key(num), name = name, sortName = (name ?: num.orEmpty()).lowercase(), startedAt = p.at?.takeIf { it > 0 } ?: f.modified, durationMs = length, sizeBytes = f.size, channels = channels,
             mime = mime ?: "audio/*", starred = cube?.optString("starred") == "true", note = cube?.optString("comment")?.ifBlank { null }, address = cube?.optString("addr")?.ifBlank { null },
             lat = loc.getOrNull(0)?.takeIf { loc.size == 2 }, lon = loc.getOrNull(1)?.takeIf { loc.size == 2 },
         )
@@ -177,44 +221,88 @@ class Library(private val ctx: Context) {
 
     // Moving to another phone
 
-    /** Settings, caller rules and everything known about each recording, without the audio. */
-    suspend fun exportData(to: Uri) = withContext(Dispatchers.IO) {
-        val list = JSONArray()
-        for (part in dao.ids(Filter().ids()).chunked(200)) for (r in dao.getAll(part)) list.put(JSONObject().apply {
-            put("file", r.fileName); put("at", r.startedAt); put("kind", r.kind.name); put("dir", r.direction.name); putOpt("app", r.appPackage); putOpt("number", r.number); putOpt("name", r.name)
-            put("star", r.starred); putOpt("note", r.note); putOpt("sim", r.sim); putOpt("lat", r.lat); putOpt("lon", r.lon); putOpt("address", r.address)
-            put("marks", JSONArray(dao.marksOf(r.id).map { JSONObject().put("ms", it.posMs).put("label", it.label) }))
-            if (r.transcribed) put("lines", JSONArray(dao.linesOf(r.id).map { JSONArray(listOf(it.startMs, it.endMs, it.side, it.text)) }))
-        })
-        val rules = JSONArray(misc.allRules().map { JSONObject().put("number", it.number).putOpt("name", it.name).put("record", it.record.name).put("star", it.star) })
-        val all = JSONObject().put("openacr", 1).put("settings", prefs.export()).put("rules", rules).put("recordings", list)
-        ctx.contentResolver.openOutputStream(to, "wt")!!.use { o -> GZIPOutputStream(o).bufferedWriter().use { it.write(all.toString()) } }
+    /** Settings, caller rules and everything known about each recording, without the audio. Written piece by piece, whatever the size. */
+    suspend fun exportData(to: Uri, progress: (Int, Int) -> Unit) = withContext(Dispatchers.IO) {
+        val ids = dao.ids(Filter().ids())
+        val out = ctx.contentResolver.openOutputStream(to, "wt") ?: throw IOException("Cannot write there")
+        JsonWriter(GZIPOutputStream(out).bufferedWriter()).use { w ->
+            fun JsonWriter.maybe(k: String, v: String?) { if (v != null) name(k).value(v) }
+            w.beginObject().name("openacr").value(1)
+            w.name("settings").value(prefs.export().toString())
+            w.name("rules").beginArray()
+            for (r in misc.allRules()) { w.beginObject().name("number").value(r.number); w.maybe("name", r.name); w.name("record").value(r.record.name).name("star").value(r.star).endObject() }
+            w.endArray().name("recordings").beginArray()
+            var n = 0
+            for (part in ids.chunked(200)) {
+                for (r in dao.getAll(part)) {
+                    w.beginObject().name("file").value(r.fileName).name("at").value(r.startedAt).name("kind").value(r.kind.name).name("dir").value(r.direction.name).name("star").value(r.starred).name("ch").value(r.channels.toLong())
+                    w.maybe("app", r.appPackage); w.maybe("number", r.number); w.maybe("name", r.name); w.maybe("note", r.note); w.maybe("sim", r.sim); w.maybe("address", r.address)
+                    if (r.lat != null && r.lon != null) w.name("lat").value(r.lat).name("lon").value(r.lon)
+                    w.name("marks").beginArray()
+                    for (m in dao.marksOf(r.id)) w.beginArray().value(m.posMs).value(m.label).endArray()
+                    w.endArray()
+                    if (r.transcribed) { w.name("lines").beginArray(); for (l in dao.linesOf(r.id)) w.beginArray().value(l.startMs).value(l.endMs).value(l.side.toLong()).value(l.text).endArray(); w.endArray() }
+                    w.endObject()
+                }
+                n += part.size
+                progress(n, ids.size)
+            }
+            w.endArray().endObject()
+        }
     }
 
-    suspend fun importData(from: Uri): Int = withContext(Dispatchers.IO) {
-        val j = JSONObject(ctx.contentResolver.openInputStream(from)!!.use { GZIPInputStream(it).bufferedReader().readText() })
-        require(j.optInt("openacr") == 1) { "Not an OpenACR file" }
-        prefs.import(j.getJSONObject("settings"))
-        j.getJSONArray("rules").objects().forEach { r -> val n = r.getString("number"); Names.key(n)?.let { misc.save(Rule(it, n, r.optString("name").ifEmpty { null }, RuleMode.valueOf(r.getString("record")), r.getBoolean("star"))) } }
+    suspend fun importData(from: Uri, progress: (Int, Int) -> Unit): Int = withContext(Dispatchers.IO) {
         val byFile = HashMap<String, Long>()
-        for (part in dao.ids(Filter().ids()).chunked(500)) dao.getAll(part).forEach { byFile[it.fileName] = it.id }
+        Graph.db.query("SELECT fileName, id FROM recordings", null).use { while (it.moveToNext()) byFile[it.getString(0)] = it.getLong(1) }
+        val input = ctx.contentResolver.openInputStream(from) ?: throw IOException("Cannot read this file")
         var n = 0
-        for (o in j.getJSONArray("recordings").objects()) {
-            val r = dao.get(byFile[o.getString("file")] ?: continue) ?: continue
-            fun s(k: String) = o.optString(k).ifEmpty { null }
-            dao.update(r.copy(
-                startedAt = o.getLong("at"), kind = Kind.valueOf(o.getString("kind")), direction = Direction.valueOf(o.getString("dir")), appPackage = s("app"), number = s("number"), numberKey = Names.key(s("number")), name = s("name"),
-                sortName = (s("name") ?: s("number").orEmpty()).lowercase(), starred = o.getBoolean("star"), note = s("note"), sim = s("sim"), address = s("address"),
-                lat = if (o.has("lat")) o.getDouble("lat") else null, lon = if (o.has("lon")) o.getDouble("lon") else null,
-            ))
-            if (dao.marksOf(r.id).isEmpty()) dao.marks(o.getJSONArray("marks").objects().map { Mark(recordingId = r.id, posMs = it.getLong("ms"), label = it.optString("label")) })
-            o.optJSONArray("lines")?.let { l -> dao.transcript(r.id, (0 until l.length()).map { k -> l.getJSONArray(k).let { a -> Line(recordingId = r.id, startMs = a.getLong(0), endMs = a.getLong(1), side = a.getInt(2), text = a.getString(3)) } }) }
-            n++
+        val reader = try { JsonReader(GZIPInputStream(input).bufferedReader()) } catch (_: IOException) { throw IOException(ctx.getString(com.riyadm.openacr.R.string.not_our_file)) }
+        reader.use { j ->
+            var ours = false
+            j.beginObject()
+            while (j.hasNext()) when (j.nextName()) {
+                "openacr" -> ours = j.nextInt() == 1
+                "settings" -> { if (!ours) throw IOException(ctx.getString(com.riyadm.openacr.R.string.not_our_file)); prefs.import(JSONObject(j.nextString())) }
+                "rules" -> { j.beginArray(); while (j.hasNext()) readRule(j)?.let { misc.save(it) }; j.endArray() }
+                "recordings" -> { j.beginArray(); while (j.hasNext()) if (readRecording(j, byFile)) { n++; if (n % 100 == 0) progress(n, byFile.size) }; j.endArray() }
+                else -> j.skipValue()
+            }
+            j.endObject()
         }
         n
     }
 
-    private fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
+    private fun readRule(j: JsonReader): Rule? {
+        var number = ""; var name: String? = null; var mode = RuleMode.DEFAULT; var star = false
+        j.beginObject()
+        while (j.hasNext()) when (j.nextName()) { "number" -> number = j.nextString(); "name" -> name = j.nextString(); "record" -> mode = RuleMode.entries.firstOrNull { it.name == j.nextString() } ?: RuleMode.DEFAULT; "star" -> star = j.nextBoolean(); else -> j.skipValue() }
+        j.endObject()
+        return Names.key(number)?.let { Rule(it, number, name, mode, star) }
+    }
+
+    private suspend fun readRecording(j: JsonReader, byFile: Map<String, Long>): Boolean {
+        val s = HashMap<String, String>()
+        var at = 0L; var star = false; var ch = 1; var lat: Double? = null; var lon: Double? = null
+        val marks = ArrayList<Pair<Long, String>>()
+        var lines: ArrayList<Line>? = null
+        j.beginObject()
+        while (j.hasNext()) when (val k = j.nextName()) {
+            "at" -> at = j.nextLong(); "star" -> star = j.nextBoolean(); "ch" -> ch = j.nextInt(); "lat" -> lat = j.nextDouble(); "lon" -> lon = j.nextDouble()
+            "marks" -> { j.beginArray(); while (j.hasNext()) { j.beginArray(); marks += j.nextLong() to j.nextString(); j.endArray() }; j.endArray() }
+            "lines" -> { val l = ArrayList<Line>(); j.beginArray(); while (j.hasNext()) { j.beginArray(); l += Line(recordingId = 0, startMs = j.nextLong(), endMs = j.nextLong(), side = j.nextInt(), text = j.nextString()); j.endArray() }; j.endArray(); lines = l }
+            "file", "kind", "dir", "app", "number", "name", "note", "sim", "address" -> s[k] = j.nextString()
+            else -> j.skipValue()
+        }
+        j.endObject()
+        val r = dao.get(byFile[s["file"]] ?: return false) ?: return false
+        dao.update(r.copy(
+            startedAt = at.takeIf { it > 0 } ?: r.startedAt, kind = Kind.entries.firstOrNull { it.name == s["kind"] } ?: r.kind, direction = Direction.entries.firstOrNull { it.name == s["dir"] } ?: r.direction, appPackage = s["app"],
+            number = s["number"], numberKey = Names.key(s["number"]), name = s["name"], sortName = (s["name"] ?: s["number"].orEmpty()).lowercase(), starred = star, note = s["note"], sim = s["sim"], address = s["address"], lat = lat, lon = lon, channels = ch.coerceIn(1, 2),
+        ))
+        if (marks.isNotEmpty() && dao.marksOf(r.id).isEmpty()) dao.marks(marks.map { Mark(recordingId = r.id, posMs = it.first, label = it.second) })
+        lines?.let { l -> dao.transcript(r.id, l.map { it.copy(recordingId = r.id) }) }
+        return true
+    }
 
     /** Keeps names in step with the address book. */
     suspend fun refreshNames() = withContext(Dispatchers.IO) {

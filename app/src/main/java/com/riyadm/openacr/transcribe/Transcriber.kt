@@ -174,6 +174,8 @@ class TranscribeWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker
             if (r.transcribed || r.deletedAt > 0) continue
             // A call in progress needs the processor more.
             while (Graph.recorder.active) kotlinx.coroutines.delay(5000)
+            // A phone that keeps stopping this job would otherwise begin the same long call again and again.
+            if (runAttemptCount > 3) { Graph.log.add("error", "Transcript given up: the phone kept stopping it", id); continue }
             try { Graph.transcriber.transcribe(r) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { Graph.log.add("error", "Transcript failed: ${e.message}", id) }
         }
         return Result.success()

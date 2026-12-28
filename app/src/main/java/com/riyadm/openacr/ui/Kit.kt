@@ -25,13 +25,20 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.absoluteOffset
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -62,6 +69,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -70,6 +78,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -126,7 +135,7 @@ fun Page(title: String, back: (() -> Unit)?, actions: @Composable RowScope.() ->
         },
         snackbarHost = { SnackbarHost(LocalSnack.current) }, containerColor = MaterialTheme.colorScheme.background,
     ) { pad ->
-        Box(Modifier.fillMaxSize(), Alignment.TopCenter) {
+        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)), Alignment.TopCenter) {
             LazyColumn(Modifier.widthIn(max = ReadableWidth).fillMaxSize(), contentPadding = PaddingValues(16.dp, pad.calculateTopPadding(), 16.dp, pad.calculateBottomPadding() + 32.dp), verticalArrangement = Arrangement.spacedBy(14.dp), content = content)
         }
     }
@@ -199,7 +208,7 @@ fun Slide(title: String, value: Float, range: ClosedFloatingPointRange<Float>, s
 @Composable
 fun Ask(title: String, text: String?, yes: String, dismiss: () -> Unit, danger: Boolean = false, extra: (@Composable ColumnScope.() -> Unit)? = null, enabled: Boolean = true, ok: () -> Unit) = AlertDialog(
     onDismissRequest = dismiss, title = { Text(title) },
-    text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { if (text != null) Text(text); extra?.invoke(this) } },
+    text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) { if (text != null) Text(text); extra?.invoke(this) } },
     confirmButton = { TextButton({ ok() }, enabled = enabled) { Text(yes, color = if (danger) MaterialTheme.colorScheme.error else Color.Unspecified) } },
     dismissButton = { TextButton(dismiss) { Text(stringResource(R.string.t_cancel)) } },
 )
@@ -226,7 +235,7 @@ private val photos = android.util.LruCache<String, ImageBitmap>(120)
 
 /** Contact photo if there is one, otherwise the first letter on a colour that stays the same for a person. */
 @Composable
-fun Avatar(name: String?, number: String?, kind: Kind, size: Dp = 46.dp, selected: Boolean = false) {
+fun Avatar(name: String?, number: String?, kind: Kind, size: Dp = 46.dp, selected: Boolean = false) = key(number) {
     val ctx = LocalContext.current
     val photo by produceState(number?.let { photos.get(it) }, number) {
         if (value != null || number == null) return@produceState
@@ -317,9 +326,9 @@ fun SwipeRow(left: ImageVector, leftTint: Color, onLeft: () -> Unit, right: Imag
     val doRight by rememberUpdatedState(onRight)
     Box(Modifier.fillMaxWidth()) {
         val v = x.value
-        if (v != 0f) Box(Modifier.matchParentSize().background((if (v > 0) rightTint else leftTint).copy(alpha = 0.18f)).padding(horizontal = 26.dp), if (v > 0) Alignment.CenterStart else Alignment.CenterEnd) { Icon(if (v > 0) right else left, null, tint = if (v > 0) rightTint else leftTint) }
+        if (v != 0f) Box(Modifier.matchParentSize().background((if (v > 0) rightTint else leftTint).copy(alpha = 0.18f)).padding(horizontal = 26.dp), if (v > 0) AbsoluteAlignment.CenterLeft else AbsoluteAlignment.CenterRight) { Icon(if (v > 0) right else left, null, tint = if (v > 0) rightTint else leftTint) }
         Box(
-            Modifier.offset { IntOffset(x.value.roundToInt(), 0) }.background(MaterialTheme.colorScheme.background).pointerInput(enabled) {
+            Modifier.absoluteOffset { IntOffset(x.value.roundToInt(), 0) }.background(MaterialTheme.colorScheme.background).pointerInput(enabled) {
                 if (!enabled) return@pointerInput
                 val limit = 96.dp.toPx()
                 detectHorizontalDragGestures(
