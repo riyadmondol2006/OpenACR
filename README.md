@@ -1,6 +1,7 @@
 <p align="center"><img src="brand/icon.svg" width="112" alt=""></p>
 <h1 align="center">OpenACR</h1>
 <p align="center">A call recorder for Android that hears both sides: phone calls, WhatsApp, Telegram, Signal and about 90 other apps.<br>Free, open source, no ads, no account, nothing leaves the phone.</p>
+<p align="center"><a href="https://github.com/riyadmondol2006/OpenACR/releases/latest"><img src="https://img.shields.io/github/v/release/riyadmondol2006/OpenACR?label=latest&color=3FD9B8" alt="Latest version"></a> <a href="https://github.com/riyadmondol2006/OpenACR/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/riyadmondol2006/OpenACR/release.yml?branch=main&label=build" alt="Build status"></a></p>
 <p align="center"><a href="https://github.com/riyadmondol2006/OpenACR/releases/latest"><b>Download</b></a> · <a href="docs/FEATURES.md">Features</a> · <a href="docs/HOW_IT_WORKS.md">How it works</a> · <a href="docs/PRIVACY.md">Privacy</a></p>
 
 <p align="center"><img src="docs/images/screens.webp" alt="The list of recordings, a recording with both voices, its transcript, and the health page" width="920"></p>
