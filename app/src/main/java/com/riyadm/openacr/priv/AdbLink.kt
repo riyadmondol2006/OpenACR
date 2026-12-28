@@ -97,7 +97,7 @@ class AdbLink(private val ctx: Context) {
     private fun wirelessOff() {
         // Android ends everything that wireless debugging started once no kind of debugging is left. USB debugging
         // keeps the engine alive; if it cannot be on, wireless debugging has to stay on.
-        if (!global(USB) && !(global(USB, true) && global(USB))) return
+        if (!global(USB) && !global(USB, true)) return
         global(WIRELESS, false)
         byUs.delete()
     }
