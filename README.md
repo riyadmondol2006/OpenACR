@@ -4,7 +4,11 @@
 <p align="center"><a href="https://github.com/riyadmondol2006/OpenACR/releases/latest"><img src="https://img.shields.io/github/v/release/riyadmondol2006/OpenACR?label=latest&color=3FD9B8" alt="Latest version"></a> <a href="https://github.com/riyadmondol2006/OpenACR/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/riyadmondol2006/OpenACR/release.yml?branch=main&label=build" alt="Build status"></a></p>
 <p align="center"><a href="https://github.com/riyadmondol2006/OpenACR/releases/latest"><b>Download</b></a> · <a href="docs/FEATURES.md">Features</a> · <a href="docs/HOW_IT_WORKS.md">How it works</a> · <a href="docs/PRIVACY.md">Privacy</a></p>
 
-<p align="center"><img src="docs/images/screens.webp" alt="The list of recordings, a recording with both voices, its transcript, and the health page" width="920"></p>
+<p align="center">
+  <a href="docs/images/1-recordings.webp"><img src="docs/images/1-recordings.webp" alt="The list of recordings" width="30%"></a>&nbsp;
+  <a href="docs/images/2-recording.webp"><img src="docs/images/2-recording.webp" alt="A recording with both voices, a note and marks" width="30%"></a>&nbsp;
+  <a href="docs/images/3-transcript.webp"><img src="docs/images/3-transcript.webp" alt="The transcript, with who said what" width="30%"></a>
+</p>
 
 ## What it does
 
