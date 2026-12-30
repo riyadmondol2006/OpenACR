@@ -90,7 +90,7 @@ object Fix {
 
 @Composable
 private fun name(i: Item) = when (i) {
-    Item.ENGINE -> stringResource(R.string.t_recording_engine); Item.MICROPHONE -> stringResource(R.string.t_microphone); Item.PHONE -> stringResource(R.string.t_phone_state); Item.CALL_LOG -> stringResource(R.string.t_call_log); Item.CONTACTS -> stringResource(R.string.t_contacts)
+    Item.ENGINE -> stringResource(R.string.t_recording_engine); Item.STAND_IN -> stringResource(R.string.t_stand_in_for_the_engine); Item.MICROPHONE -> stringResource(R.string.t_microphone); Item.PHONE -> stringResource(R.string.t_phone_state); Item.CALL_LOG -> stringResource(R.string.t_call_log); Item.CONTACTS -> stringResource(R.string.t_contacts)
     Item.NOTIFICATIONS -> stringResource(R.string.t_notifications); Item.LISTENER -> stringResource(R.string.t_notification_access); Item.ACCESSIBILITY -> stringResource(R.string.t_accessibility_service); Item.BATTERY -> stringResource(R.string.t_runs_without_battery_limits)
     Item.AUTOSTART -> stringResource(R.string.t_start_by_itself); Item.OVERLAY -> stringResource(R.string.t_show_over_other_apps); Item.STORAGE -> stringResource(R.string.t_recording_folder); Item.SPACE -> stringResource(R.string.t_free_space)
 }
@@ -98,6 +98,7 @@ private fun name(i: Item) = when (i) {
 @Composable
 private fun why(i: Item, ok: Boolean) = when (i) {
     Item.ENGINE -> if (ok) stringResource(R.string.t_running_records_both_sides_of_calls) else stringResource(R.string.t_off_without_it_the_other_side)
+    Item.STAND_IN -> stringResource(R.string.t_if_the_engine_stops_nothing_could)
     Item.MICROPHONE -> stringResource(R.string.t_records_your_voice)
     Item.PHONE -> stringResource(R.string.t_tells_openacr_when_a_call_starts)
     Item.CALL_LOG -> stringResource(R.string.t_shows_the_number_and_finds_calls)
@@ -130,7 +131,7 @@ fun rememberFix(go: (String) -> Unit): (Item) -> Unit {
     val ask = rememberPermission()
     return { i ->
         when (i) {
-            Item.ENGINE -> go("engine")
+            Item.ENGINE, Item.STAND_IN -> go("engine")
             Item.MICROPHONE -> ask(arrayOf(Manifest.permission.RECORD_AUDIO)); Item.PHONE -> ask(arrayOf(Manifest.permission.READ_PHONE_STATE)); Item.CALL_LOG -> ask(arrayOf(Manifest.permission.READ_CALL_LOG)); Item.CONTACTS -> ask(arrayOf(Manifest.permission.READ_CONTACTS))
             Item.NOTIFICATIONS -> if (Build.VERSION.SDK_INT >= 33) ask(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) else Fix.details(ctx)
             Item.LISTENER -> Fix.listener(ctx); Item.ACCESSIBILITY -> Fix.accessibility(ctx); Item.BATTERY -> Fix.battery(ctx); Item.AUTOSTART -> Fix.autostart(ctx); Item.OVERLAY -> Fix.overlay(ctx)
@@ -197,12 +198,15 @@ fun LazyListScope.engineSetup(state: Privileged.State, rooted: Boolean, start: (
     val ready = state is Privileged.State.Ready
     if (state is Privileged.State.Failed) item { Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.large) { Text(state.reason, Modifier.fillMaxWidth().padding(16.dp), color = MaterialTheme.colorScheme.onErrorContainer) } }
     if (state is Privileged.State.Connecting) item { Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp); Spacer(Modifier.width(12.dp)); Text(stringResource(R.string.t_starting_the_recording_engine)) } }
-    if (ready) return
-    if (rooted) item { Group(stringResource(R.string.t_your_phone_is_rooted)) { Item(stringResource(R.string.t_use_root), stringResource(R.string.t_works_after_every_restart_without_doing), Icons.Rounded.Tag); ButtonLine(stringResource(R.string.t_allow_root)) { start(Privileged.Method.ROOT) } } }
-    if (Privileged.shizukuInstalled) item { Group(stringResource(R.string.t_shizuku_is_installed)) { Item(stringResource(R.string.t_use_shizuku), if (Privileged.shizukuRunning) stringResource(R.string.t_it_is_running_openacr_only_needs) else stringResource(R.string.t_start_shizuku_first_then_come_back), Icons.Rounded.Terminal); ButtonLine(stringResource(R.string.t_connect), Privileged.shizukuRunning) { start(Privileged.Method.SHIZUKU) } } }
+    // Shizuku ends with every restart of the phone. A second way that needs nobody keeps calls from getting lost.
+    val second = state is Privileged.State.Ready && state.method == Privileged.Method.SHIZUKU && Build.VERSION.SDK_INT >= 30 && !Privileged.adb.paired
+    if (ready && !second) return
+    if (!ready && rooted) item { Group(stringResource(R.string.t_your_phone_is_rooted)) { Item(stringResource(R.string.t_use_root), stringResource(R.string.t_works_after_every_restart_without_doing), Icons.Rounded.Tag); ButtonLine(stringResource(R.string.t_allow_root)) { start(Privileged.Method.ROOT) } } }
+    if (!ready && Privileged.shizukuInstalled) item { Group(stringResource(R.string.t_shizuku_is_installed)) { Item(stringResource(R.string.t_use_shizuku), if (Privileged.shizukuRunning) stringResource(R.string.t_it_is_running_openacr_only_needs) else stringResource(R.string.t_start_shizuku_first_then_come_back), Icons.Rounded.Terminal); ButtonLine(stringResource(R.string.t_connect), Privileged.shizukuRunning) { start(Privileged.Method.SHIZUKU) } } }
     if (Build.VERSION.SDK_INT >= 30) item {
-        Group(stringResource(R.string.t_pair_with_your_phone)) {
-            Item(stringResource(R.string.t_no_root_and_no_computer_needed), stringResource(R.string.t_uses_androids_own_wireless_debugging_once), Icons.Rounded.AutoFixHigh)
+        Group(if (second) stringResource(R.string.t_a_second_way_to_start_the) else stringResource(R.string.t_pair_with_your_phone)) {
+            if (second) Item(stringResource(R.string.t_recommended_with_shizuku), stringResource(R.string.t_shizuku_has_to_be_started_again), Icons.Rounded.AutoFixHigh)
+            else Item(stringResource(R.string.t_no_root_and_no_computer_needed), stringResource(R.string.t_uses_androids_own_wireless_debugging_once), Icons.Rounded.AutoFixHigh)
             Divide()
             Step(1, stringResource(R.string.t_connect_to_wi_fi), onWifi, stringResource(R.string.t_any_network_will_do_nothing_is)) { if (!onWifi) FilledTonalButton({ Fix.wifi(ctx) }) { Text(stringResource(R.string.t_open_wi_fi)) } }
             Step(2, stringResource(R.string.t_unlock_developer_options), developer, stringResource(R.string.t_in_about_phone_tap_build_number)) { if (!developer) FilledTonalButton({ Fix.about(ctx) }) { Text(stringResource(R.string.t_open_about_phone)) } }

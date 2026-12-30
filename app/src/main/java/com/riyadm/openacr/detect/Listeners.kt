@@ -140,7 +140,7 @@ class CallAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         instance = this
-        Graph.prefs.hadAccessibility.value = true
+        if (!Graph.prefs.standIn.value) Graph.prefs.hadAccessibility.value = true
         AudioModeWatch.hold(this)
         watch = Graph.scope.launch(kotlinx.coroutines.Dispatchers.Main) { launch { Graph.prefs.voipExtra.flow.collect { configure() } }; launch { Graph.prefs.volumeKeys.flow.collect { configure() } } }
     }

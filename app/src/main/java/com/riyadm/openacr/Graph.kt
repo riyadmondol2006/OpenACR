@@ -63,7 +63,7 @@ class App : Application() {
             if (!Graph.prefs.onboarded.value) return@launch
             // A process can be started in the middle of a call. Picking it up comes before everything else.
             launch(Dispatchers.Main) { Graph.brain.resync() }
-            if (Privileged.method != null) Privileged.awaitReady(10_000)
+            if (Privileged.method != null) { Privileged.awaitReady(10_000); if (!Privileged.ready) { Graph.keeper.standIn(); Graph.keeper.restartEngine(keep = true); launch { delay(20_000); if (!Privileged.ready && Privileged.method != null) Graph.keeper.engineDown() } } }
             delay(1500)
             Graph.recorder.collect()
             delay(3000)

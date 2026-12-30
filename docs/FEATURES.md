@@ -52,6 +52,7 @@ when it records.
 | Stops at the first method that fails | Notices silence *during* the call, changes the method within seconds while the microphone and app sound keep running, and remembers per phone, app and headset what worked |
 | A crash or an empty battery loses the recording | Sound is written to a crash-safe journal and turned into a normal file later, also after a restart |
 | The phone closes the app during a call | The engine keeps recording on its own and wakes the app again |
+| A silent recording is found when it is too late | A warning during the call when not a single sound arrives, and before the next call when something needs fixing |
 | Missed calls go unnoticed | The call log is compared with the library twice a day |
 | Services that switch themselves off | Switched on again automatically |
 | Wireless debugging has to stay on | Only needed for a moment. App updates do not need it at all |

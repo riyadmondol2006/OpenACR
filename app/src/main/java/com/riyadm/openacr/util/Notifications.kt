@@ -22,6 +22,7 @@ object Notifications {
     const val WORK = "work"
     const val UPDATE = "update"
     const val PAIRING = "pairing"
+    const val SILENT = "silent"
 
     const val ID_RECORDING = 1
     const val ID_AFTER = 2
@@ -31,6 +32,7 @@ object Notifications {
     const val ID_UPDATE = 6
     const val ID_TRANSCRIBE = 7
     const val ID_BACKUP_TROUBLE = 8
+    const val ID_SILENT = 9
 
     fun createChannels(ctx: Context) {
         fun ch(id: String, name: Int, level: Int) = NotificationChannel(id, ctx.getString(name), level).apply { setShowBadge(false); if (level <= NotificationManager.IMPORTANCE_LOW) setSound(null, null) }
@@ -38,6 +40,7 @@ object Notifications {
             ch(RECORDING, R.string.channel_recording, NotificationManager.IMPORTANCE_LOW), ch(AFTER, R.string.channel_after, NotificationManager.IMPORTANCE_LOW),
             ch(ATTENTION, R.string.channel_attention, NotificationManager.IMPORTANCE_DEFAULT), ch(WORK, R.string.channel_work, NotificationManager.IMPORTANCE_LOW),
             ch(UPDATE, R.string.channel_update, NotificationManager.IMPORTANCE_LOW), ch(PAIRING, R.string.channel_pairing, NotificationManager.IMPORTANCE_HIGH),
+            ch(SILENT, R.string.channel_silent, NotificationManager.IMPORTANCE_HIGH).apply { enableVibration(true); vibrationPattern = longArrayOf(0, 250, 150, 250) },
         ))
     }
 

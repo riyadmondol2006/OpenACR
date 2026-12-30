@@ -58,6 +58,19 @@ checked against the app's user id.
 
 Phone makers change audio drivers, so no app can promise every method on every model. That is why OpenACR tries, checks and tells.
 
+## When the engine stops
+
+Shizuku ends with every restart of the phone, and Android ends everything started through debugging when debugging is switched off. Without the engine,
+Android mutes the microphone of every ordinary app during calls. So within seconds:
+
+- The accessibility service of OpenACR **stands in**. The engine gave the app the right to switch it on by itself. Calls are noticed and have at least your
+  side. It is switched off again when the engine is back. *Repair itself* on the engine page turns this off.
+- A notification says that the engine is off, why, and what brings it back.
+- During a call the engine is started again and again. As soon as it is there, the same recording goes on with both sides.
+- If not a single sound arrives during a call, OpenACR says so while the call is still running.
+
+With Shizuku it is worth pairing OpenACR directly as well. Then it starts its engine by itself after a restart.
+
 ## Without the engine
 
 OpenACR also works with nothing but its accessibility service, the way Cube ACR does without its helper. It then hears calls through the microphone: your

@@ -38,10 +38,13 @@ class AfterCall(private val ctx: Context) {
         Graph.library.cleanup()
     }
 
+    /** Recorded by the app's own microphone although an engine is set up. */
+    private fun engineWasOff(r: Recording) = Privileged.method != null && Rung.of(r.method)?.shell == false
+
     /** Says so at once when a recording is not what it should be, instead of leaving it to be found out weeks later. */
     private fun warn(r: Recording) {
         val text = when (r.health) {
-            Health.SILENT -> R.string.warn_silent
+            Health.SILENT -> if (engineWasOff(r)) R.string.warn_engine_off else R.string.warn_silent
             Health.ONE_SIDED -> R.string.warn_one_sided
             // Expected without the engine. With it, something kept it from working.
             Health.MIC_ONLY -> if (Privileged.method != null) R.string.warn_mic_only else return

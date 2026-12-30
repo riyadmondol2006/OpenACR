@@ -52,7 +52,17 @@
     </plurals>
     <string name="missed_text">Tap to find out why and fix it.</string>
     <string name="engine_down">The recording engine is off</string>
-    <string name="engine_down_text">Calls may only have your side until it is started again. Tap to fix.</string>
+    <string name="engine_down_text">Until then Android mutes the microphone during calls, and recordings stay silent. Tap to fix.</string>
+    <string name="stand_in_text">Until then the accessibility service stands in, and calls may only have your side. Tap to fix.</string>
+    <string name="why_shizuku">Shizuku has stopped. Open it and start it again.</string>
+    <string name="why_wifi">OpenACR needs Wi-Fi for a moment to start it.</string>
+    <string name="why_engine">OpenACR could not start it.</string>
+    <string name="channel_silent">Calls that are not recorded</string>
+    <string name="silent_title">This call is not being recorded</string>
+    <string name="silent_without_engine">The recording picks up at once when the engine is back.</string>
+    <string name="silent_with_engine">Not a single sound arrives. OpenACR keeps trying other methods.</string>
+    <string name="notif_silent">No sound arrives. Tap the warning for help.</string>
+    <string name="warn_engine_off">The recording engine was off, so Android muted the microphone.</string>
     <string name="announce_incoming">Call from %1$s</string>
     <string name="need_passphrase">These files are encrypted. Enter the passphrase first.</string>
     <string name="need_passphrase_backup">Encryption is on, but this phone does not know the passphrase. Enter it under Backup.</string>
@@ -314,7 +324,7 @@
     <string name="t_microphone_phone_call_log_contacts_notifications">Microphone, phone, call log, contacts, notifications, notification access and no battery limits. It also lets OpenACR restart the engine by itself after a reboot.</string>
     <string name="t_grant_all">Grant all</string>
     <string name="t_repair_itself">Repair itself</string>
-    <string name="t_switches_openacrs_own_services_back_on">Switches OpenACR\'s own services back on if the phone turns them off</string>
+    <string name="t_switches_openacrs_own_services_back_on">Switches OpenACR\'s own services back on if the phone turns them off, and lets the accessibility service stand in while the engine is off</string>
     <string name="t_what_works_on_this_phone">What works on this phone</string>
     <string name="t_learn_again">Learn again</string>
     <string name="t_turn_the_engine_off">Turn the engine off</string>
@@ -673,4 +683,10 @@
     <string name="t_opens_github_with_facts_about_the">Opens GitHub with facts about the phone filled in, nothing about your calls</string>
     <string name="t_phone_line_alone">Phone line alone</string>
     <string name="t_phone_calls_over_wi_fi">Phone calls over Wi-Fi</string>
+    <string name="t_the_recording_engine_was_off_during">The recording engine was off during this call, so Android muted the microphone. See what helps.</string>
+    <string name="t_stand_in_for_the_engine">Stand-in for the engine</string>
+    <string name="t_if_the_engine_stops_nothing_could">If the engine stops, nothing could take over, and Android would mute the microphone</string>
+    <string name="t_a_second_way_to_start_the">A second way to start the engine</string>
+    <string name="t_recommended_with_shizuku">Recommended with Shizuku</string>
+    <string name="t_shizuku_has_to_be_started_again">Shizuku has to be started again after every restart of the phone, and calls are not fully recorded until then. Paired directly, OpenACR starts its engine by itself.</string>
 </resources>

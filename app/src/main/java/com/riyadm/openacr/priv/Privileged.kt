@@ -125,7 +125,16 @@ object Privileged {
         // One that dies young would only die again, so the next tries come from a schedule with growing pauses.
         val lived = SystemClock.elapsedRealtime() - bornAt
         if (lived > 60_000) diedYoung = 0
-        if (lived > 60_000 || Graph.recorder.active) reconnect() else diedYoung++
+        val now = lived > 60_000 || Graph.recorder.active
+        if (!now) diedYoung++
+        // Without the engine nobody else may listen during a call, and some calls would not even be noticed. So somebody stands in at once.
+        Graph.scope.launch {
+            if (now && connect(method ?: return@launch)) return@launch
+            Graph.keeper.standIn()
+            // Android runs planned work when it likes. The next call may come before that.
+            delay(20_000)
+            if (!ready && method != null) Graph.keeper.engineDown()
+        }
         Graph.keeper.restartEngine(if (diedYoung == 0) 0 else (15L shl diedYoung.coerceAtMost(8)))
     }
 
@@ -246,6 +255,7 @@ object Privileged {
         if (shizukuRunning) runCatching { Shizuku.unbindUserService(shizukuArgs, shizukuConnection, true) }
         runCatching { d?.quit() }
         _state.value = State.Off
+        Graph.keeper.standDown()
     }
 
     /** Lets the daemon give this app the permissions the user agreed to. Returns the steps that failed. */

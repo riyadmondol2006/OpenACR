@@ -92,7 +92,7 @@ class RecordingService : Service(), SensorEventListener {
         val b = Notifications.builder(this, Notifications.RECORDING).setContentTitle(who).setOngoing(true).setCategory(Notification.CATEGORY_SERVICE).setSilent(true)
             .setForegroundServiceBehavior(if (live != null) androidx.core.app.NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE else androidx.core.app.NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
         if (live != null) {
-            b.setContentText(getString(if (live.problem) R.string.notif_problem else R.string.notif_recording)).setUsesChronometer(true).setWhen(System.currentTimeMillis() - (SystemClock.elapsedRealtime() - live.since)).setShowWhen(true)
+            b.setContentText(getString(if (live.silent) R.string.notif_silent else if (live.problem) R.string.notif_problem else R.string.notif_recording)).setUsesChronometer(true).setWhen(System.currentTimeMillis() - (SystemClock.elapsedRealtime() - live.since)).setShowWhen(true)
             if (!Graph.prefs.hideControls.value || info?.kind == Kind.MIC) {
                 b.addAction(R.drawable.ic_stop, getString(R.string.stop), action(this, TOGGLE))
                 b.addAction(R.drawable.ic_mark, if (live.marks > 0) getString(R.string.mark_n, live.marks) else getString(R.string.mark), action(this, MARK))

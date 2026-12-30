@@ -39,6 +39,8 @@ class Prefs(ctx: Context) {
     val engineKnown = set("engine_known").local()
     val selfHeal = bool("self_heal", true)
     val hadAccessibility = bool("had_accessibility", false).local()
+    /** The accessibility service was switched on by the app itself, only for as long as the engine is away. */
+    val standIn = bool("stand_in", false).local()
     val hadListener = bool("had_listener", false).local()
 
     // What gets recorded

@@ -190,7 +190,7 @@ fun DetailScreen(id: Long, back: (() -> Unit)?, go: (String) -> Unit, gone: () -
                 item { Header(r, go) }
                 if (r.health == Health.SILENT || r.health == Health.ONE_SIDED) item {
                     Surface(color = voices.warn.copy(alpha = 0.13f), shape = MaterialTheme.shapes.large, onClick = { go("health") }) {
-                        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Rounded.Warning, null, tint = voices.warn); Spacer(Modifier.width(12.dp)); Text(if (r.health == Health.SILENT) stringResource(R.string.t_no_voices_were_found_in_this) else stringResource(R.string.t_only_one_side_was_captured_see), style = MaterialTheme.typography.bodyMedium) }
+                        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Rounded.Warning, null, tint = voices.warn); Spacer(Modifier.width(12.dp)); Text(if (r.health == Health.SILENT && Rung.of(r.method)?.shell == false) stringResource(R.string.t_the_recording_engine_was_off_during) else if (r.health == Health.SILENT) stringResource(R.string.t_no_voices_were_found_in_this) else stringResource(R.string.t_only_one_side_was_captured_see), style = MaterialTheme.typography.bodyMedium) }
                     }
                 }
                 item { CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) { PlayerBlock(r, outline, marks, play) { sheet = it } } }

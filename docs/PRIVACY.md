@@ -22,7 +22,7 @@ Passwords and sign-in tokens are encrypted with a key in the phone's key store. 
 | Phone, call log | when a call starts, with which number, and which calls were missed |
 | Contacts | names instead of numbers |
 | Notification access | noticing calls in apps, and who is calling. Only call notifications are looked at |
-| Accessibility service | the only way Android lets an app listen during a call without the engine. It is told when a calling app opens its screen, nothing else |
+| Accessibility service | the only way Android lets an app listen during a call without the engine. It is told when a calling app opens its screen, nothing else. If you use the engine, OpenACR switches this on by itself while the engine is off, and off again afterwards |
 | Show over other apps | the floating button, if you turn it on |
 | Location | place tags, if you turn them on |
 | Install apps | updating itself |

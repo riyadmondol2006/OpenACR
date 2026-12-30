@@ -46,7 +46,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 
 /** What the notification, the bubble and the screens show while recording. */
-data class Live(val info: CallInfo, val since: Long, val rung: Rung? = null, val marks: Int = 0, val problem: Boolean = false)
+data class Live(val info: CallInfo, val since: Long, val rung: Rung? = null, val marks: Int = 0, val problem: Boolean = false, val silent: Boolean = false)
 
 class Recorder(private val ctx: Context) {
     private val audio = ctx.getSystemService(AudioManager::class.java)
@@ -153,6 +153,10 @@ class Recorder(private val ctx: Context) {
         private var modeAt = 0L
         private var netMs = 0L
         private var lineModeMs = 0L
+        /** For how long there has not been a single sound, on either side. */
+        private var nothingMs = 0L
+        private var warned = false
+        private var rescuing = false
         private var framesOut = 0L
         private var startNs = 0L
         private var restore: (() -> Unit)? = null
@@ -192,13 +196,14 @@ class Recorder(private val ctx: Context) {
                 if (unwanted) { file.delete(); journal = null }
                 if (journal != null) writeSide()
                 synchronized(this@Recorder) { if (session === this) { session = null; _live.value = null } }
+                if (warned) Graph.keeper.silentCall(false)
                 if (broke && info.kind != Kind.MIC) again(info, lasted)
                 Graph.scope.launch(Dispatchers.Main) { RecordingService.refresh(ctx) }
                 runCatching { if (journal != null) runBlocking { val sum = summary(); val whole = join(file); finish(whole, if (whole == file) info else null, sum, true) } }.onFailure { Log.e(TAG, "finish", it); Graph.log.add("error", "Saving will be tried again: ${it.message}") }
                 busy -= id
                 continues?.let { busy -= it }
                 Graph.scope.launch(Dispatchers.Main) { RecordingService.refresh(ctx) }
-                Graph.scope.launch { collect() }
+                Graph.scope.launch { Graph.keeper.standDown(); collect() }
                 lock.release()
             }
         }
@@ -243,6 +248,7 @@ class Recorder(private val ctx: Context) {
                 if (source !== s) continue
                 val now = SystemClock.elapsedRealtime()
                 if (phone && now - modeAt > 1000) { modeAt = now; val net = audio.mode == AudioManager.MODE_IN_COMMUNICATION; if (net) netMs += 1000 else lineModeMs += 1000; ladder.overNet = net }
+                if (wanted) watch(s)
                 when {
                     s.ended && c == null -> lost(s, "stopped")
                     s.dead -> lost(s, "input stopped")
@@ -252,6 +258,31 @@ class Recorder(private val ctx: Context) {
             // What is still on its way belongs to the call.
             source?.let { s -> s.close(); while (true) write(s.poll(0) ?: break, null) }
             source = null
+        }
+
+        /** Gets help when the engine is missing, and says so while it still matters when nothing at all is heard. */
+        private fun watch(s: PcmSource) {
+            if (s !is DaemonSource && Privileged.method != null && !rescuing) { rescuing = true; rescue() }
+            val silent = nothingMs >= if (s is DaemonSource) 20_000 else 6_000
+            if (silent == warned) return
+            // One word after a long silence is enough to take the warning back.
+            if (!silent && nothingMs > 0) return
+            warned = silent
+            _live.value = _live.value?.copy(silent = silent)
+            Graph.scope.launch(Dispatchers.Main) { Graph.keeper.silentCall(silent); RecordingService.refresh(ctx) }
+            if (silent) Graph.log.add("error", if (s is DaemonSource) "No sound at all with ${ladder.current.id}" else "No sound at all: the engine is off and Android mutes the microphone")
+        }
+
+        /** The engine is away. The stand-in unmutes the microphone, and the engine is started again until it works. */
+        private fun rescue() = Graph.scope.launch {
+            Graph.keeper.standIn()
+            var pause = 3000L
+            while (running && !Privileged.ready) {
+                Privileged.method?.let { Privileged.connect(it) }
+                delay(pause)
+                pause = (pause * 3 / 2).coerceAtMost(20_000)
+            }
+            rescuing = false
         }
 
         private fun lost(s: PcmSource, why: String) {
@@ -367,6 +398,7 @@ class Recorder(private val ctx: Context) {
             val me = measure(c.pcm, frames, 0, c.channels)
             val them = if (c.channels == 2) measure(c.pcm, frames, 1, 2) else me
             if (from != null) {
+                nothingMs = if (me.peak <= 2 && them.peak <= 2 && !audio.isMicrophoneMute) nothingMs + ms else 0
                 val want = ladder.observe(me, them, ms, from.silenced, audio.isMicrophoneMute, from.lineDeaf, from.twins)
                 if (want != null) change(want)
             }

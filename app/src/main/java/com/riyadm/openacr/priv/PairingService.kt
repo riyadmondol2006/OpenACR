@@ -59,7 +59,9 @@ class PairingService : Service() {
         Graph.scope.launch {
             val ok = runCatching { check(code.length == 6 && port > 0); Privileged.adb.pair(port, code) }.onFailure { android.util.Log.w("OpenACR.engine", "pair", it) }.getOrDefault(false)
             if (!ok) { step.value = Step.FAILED; show(Step.FAILED); return@launch }
-            Graph.prefs.engineMethod.value = Privileged.Method.ADB.id
+            // Next to an engine that runs already, pairing is a second way to start it.
+            Graph.prefs.engineKnown.value += Privileged.Method.ADB.id
+            if (!Privileged.ready || Privileged.method == null) Graph.prefs.engineMethod.value = Privileged.Method.ADB.id
             val up = Privileged.connect(Privileged.Method.ADB)
             finish(if (up) Step.DONE else Step.FAILED)
         }
